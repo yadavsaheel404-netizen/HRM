@@ -1,5 +1,6 @@
 import {
   actorCan,
+  canManageCompanyCalendar,
   isExecutiveGovernanceOnly,
   resolvePrimaryRole,
   type Actor,
@@ -11,6 +12,7 @@ export type NotificationIconKind =
   | "request"
   | "break"
   | "attendance"
+  | "calendar"
   | "project"
   | "task"
   | "eod"
@@ -197,6 +199,14 @@ export function canAccessRouteForActor(
   }
   if (to === "/records") {
     return actorCan(fullActor, "records:read:all");
+  }
+  if (to === "/org") {
+    return (
+      actorCan(fullActor, "org:manage:all") ||
+      actorCan(fullActor, "audit:read:all") ||
+      actorCan(fullActor, "rbac:manage:all") ||
+      canManageCompanyCalendar(actor.roles, actor.permissions)
+    );
   }
   return false;
 }
@@ -388,13 +398,17 @@ export function resolveNotificationLink(
     );
   }
 
-  // Leave / WFH / Attendance correction request submitted -> Approver Queue
-  if (t === "request.submitted") {
+  // Leave / WFH / Attendance correction request submitted or moved to next stage -> Approver Queue
+  if (t === "request.submitted" || t === "request.hr_stage_ready") {
     return buildGuardedResult(
       {
         to: "/requests",
-        search: { section: "approvals", requestId: entityId },
-        label: "Review Request",
+        search: {
+          section: "approvals",
+          requestId: entityId,
+          queue: t === "request.hr_stage_ready" ? "hr_final" : undefined,
+        },
+        label: t === "request.hr_stage_ready" ? "Approve as HR" : "Review Request",
         icon: "request",
         fallbackTo: "/requests",
       },
@@ -749,6 +763,32 @@ export function resolveNotificationLink(
     );
   }
 
+  // Company Calendar updates
+  if (t.startsWith("calendar.") || entityType === "org_calendar_day") {
+    if (canAccessRouteForActor("/org", actor)) {
+      return buildGuardedResult(
+        {
+          to: "/org",
+          search: { tab: "structure", date: workDate },
+          label: "Open Calendar",
+          icon: "calendar",
+          fallbackTo: "/dashboard",
+        },
+        actor,
+      );
+    }
+    return buildGuardedResult(
+      {
+        to: "/my-day",
+        search: { date: workDate },
+        label: "View Schedule",
+        icon: "calendar",
+        fallbackTo: "/dashboard",
+      },
+      actor,
+    );
+  }
+
   // Historical fallback to dashboard if unrecognized
   return buildGuardedResult(
     {
@@ -775,6 +815,7 @@ function iconForType(t: string, entityType: string | null): NotificationIconKind
   if (t.startsWith("candidate.") || entityType === "candidate") return "candidate";
   if (t.startsWith("relieving.") || entityType === "relieving_case") return "relieving";
   if (t.startsWith("employee_record.") || entityType === "employee_record") return "records";
+  if (t.startsWith("calendar.") || entityType === "org_calendar_day") return "calendar";
   if (t.startsWith("automation:") || t.startsWith("attendance.")) return "attendance";
   return "general";
 }
@@ -786,6 +827,7 @@ function defaultLabelForType(t: string): string {
   if (t === "profile.submitted") return "Review Profile";
   if (t === "request.submitted") return "Review Request";
   if (t === "break_request") return "Review Break";
+  if (t.startsWith("calendar.")) return "Open Calendar";
   if (t.startsWith("interview.")) return "Open Interview";
   if (t.startsWith("relieving.")) return "View Relieving";
   if (t.startsWith("employee_record.")) return "Open Record";

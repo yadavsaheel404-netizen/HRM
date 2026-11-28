@@ -208,7 +208,59 @@ export function canAccessEmployeeDocuments(
   );
 }
 
-/** Permissions Founder is never allowed to hold (strict read-only oversight). */
+/**
+ * Company Calendar mutations (working-day overrides, holidays, weekly-off overrides,
+ * and attendance cycle period governance) are limited to authorized HR, Admin, and
+ * Super Admin users. Founder, Manager, Lead, and Employee remain strictly read-only.
+ */
+export function canManageCompanyCalendar(
+  actorRoles: readonly string[],
+  actorPermissions: readonly string[],
+): boolean {
+  if (actorRoles.includes("super_admin")) return true;
+  if (actorRoles.includes("hr")) {
+    return (
+      actorPermissions.includes("org:manage:all") ||
+      actorPermissions.includes("import:manage:all") ||
+      actorPermissions.includes("attendance:update:all")
+    );
+  }
+  if (actorRoles.includes("admin")) {
+    return (
+      actorPermissions.includes("org:manage:all") ||
+      actorPermissions.includes("import:manage:all")
+    );
+  }
+  return false;
+}
+
+/**
+ * Attendance Cycle summaries (27th–26th) are visible org-wide to Super Admin, Founder,
+ * HR, and Admin, and team-scoped read-only to Managers. Leads and Employees are denied.
+ */
+export function canViewAttendanceCycles(
+  actorRoles: readonly string[],
+  actorPermissions: readonly string[],
+): boolean {
+  if (canManageCompanyCalendar(actorRoles, actorPermissions)) return true;
+  if (actorRoles.includes("founder")) {
+    return (
+      actorPermissions.includes("attendance:read:all") ||
+      actorPermissions.includes("analytics:read:all") ||
+      actorPermissions.includes("reports:export:scoped")
+    );
+  }
+  if (actorRoles.includes("manager")) {
+    return (
+      actorPermissions.includes("attendance:read:team") ||
+      actorPermissions.includes("reports:export:scoped")
+    );
+  }
+  return false;
+}
+
+/**
+ * Permissions Founder is never allowed to hold (strict read-only oversight). */
 export function isReadOnlySafePermission(permissionKey: string): boolean {
   if (permissionKey === "reports:export:scoped") return true;
   if (

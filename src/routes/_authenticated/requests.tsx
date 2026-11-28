@@ -1,7 +1,7 @@
 import { createFileRoute, useSearch } from "@tanstack/react-router";
 import { useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
-import { useState } from "react";
-import { ArrowRight } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, ArrowRight, CheckCircle2, Clock, Info, UserCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { errorToAccessScreen } from "@/components/access-denied";
@@ -15,6 +15,7 @@ import {
   previewRequestRouting,
   submitRequest,
 } from "@/lib/requests.functions";
+import { matchesRequestQueueTab, type RequestQueueTab } from "@/lib/request-routing";
 import { REQUEST_STATUS_LABELS, REQUEST_TYPE_LABELS, optionsOf } from "@/lib/enums";
 import { todayIso } from "@/lib/timezone";
 import { PersonalizedBreakApprovalPanel } from "@/components/breaks/personalized-break-approval-panel";
@@ -33,6 +34,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 
 export const Route = createFileRoute("/_authenticated/requests")({
@@ -67,9 +69,37 @@ type ApprovalRow = {
   approver_id: string | null;
   decided_at: string | null;
   note: string | null;
-  approver?: { full_name?: string } | null;
-  decider?: { full_name?: string } | null;
+  approver?: { full_name?: string; role_label?: string | null } | null;
+  decider?: { full_name?: string; role_label?: string | null } | null;
 };
+
+function stageTitle(tier: string): string {
+  return tier === "lead" ? "Reporting Person" : "HR";
+}
+
+function decisionPhrase(tier: string, decision: string): string {
+  const actorNoun = stageTitle(tier);
+  if (decision === "approved") return `Approved as ${actorNoun}`;
+  if (decision === "rejected") return `Rejected as ${actorNoun}`;
+  return "Pending";
+}
+
+function formatApproverWithRole(
+  person?: { full_name?: string; role_label?: string | null } | null,
+  fallback = "Assigned Approver",
+): string {
+  const name = person?.full_name || fallback;
+  return person?.role_label ? `${name} (${person.role_label})` : name;
+}
+
+function normalizeQueueTab(raw?: string): RequestQueueTab | null {
+  if (!raw) return null;
+  if (raw === "reporting" || raw === "reporting_mine") return "reporting_mine";
+  if (raw === "hr" || raw === "hr_final") return "hr_final";
+  if (raw === "all") return "all";
+  if (raw === "completed") return "completed";
+  return null;
+}
 
 function requestBadgeVariant(
   status: string,
@@ -109,10 +139,10 @@ function ApprovalTrail({ approvals }: { approvals: ApprovalRow[] }) {
               }
               className="font-normal"
             >
-              {index + 1}. {a.tier.toUpperCase()} ·{" "}
+              {index + 1}. {stageTitle(a.tier)} ·{" "}
               {a.decision === "pending"
-                ? `Awaiting ${a.approver?.full_name ?? (a.tier === "hr" ? "HR" : "Lead")}`
-                : `${a.decision} (${a.decider?.full_name ?? "—"})`}
+                ? `Awaiting ${formatApproverWithRole(a.approver, a.tier === "hr" ? "HR" : "Reporting Person")}`
+                : `${decisionPhrase(a.tier, a.decision)} by ${a.decider?.full_name ?? "—"}`}
             </Badge>
           </div>
         ))}
@@ -121,10 +151,12 @@ function ApprovalTrail({ approvals }: { approvals: ApprovalRow[] }) {
       <ul className="space-y-1 text-xs text-muted-foreground">
         {ordered.map((a) => (
           <li key={a.id}>
-            <span className="font-medium uppercase">{a.tier}</span> —{" "}
+            <span className="font-medium text-foreground">
+              {a.tier === "lead" ? "Stage 1 — Reporting Approval" : "Stage 2 — HR Final Approval"}:
+            </span>{" "}
             {a.decision === "pending"
-              ? `awaiting ${a.approver?.full_name ?? (a.tier === "hr" ? "HR" : "lead")}`
-              : `${a.decision} by ${a.decider?.full_name ?? "—"} on ${formatIst(a.decided_at)}`}
+              ? `Awaiting ${formatApproverWithRole(a.approver, a.tier === "hr" ? "HR" : "Reporting Person")}`
+              : `${decisionPhrase(a.tier, a.decision)} by ${a.decider?.full_name ?? "—"} on ${formatIst(a.decided_at)}`}
             {a.note ? ` · “${a.note}”` : ""}
           </li>
         ))}
@@ -136,7 +168,7 @@ function ApprovalTrail({ approvals }: { approvals: ApprovalRow[] }) {
           className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
         >
           <span className="font-semibold">
-            Rejection reason ({rejectedWithNote.tier.toUpperCase()}):
+            Rejection reason ({stageTitle(rejectedWithNote.tier)}):
           </span>{" "}
           {rejectedWithNote.note}
         </div>
@@ -151,6 +183,7 @@ function RequestsPage() {
     section?: string;
     requestId?: string;
     breakRequestId?: string;
+    queue?: string;
   };
   const queryClient = useQueryClient();
   const canSubmit = actor.can("requests:submit:self");
@@ -179,6 +212,65 @@ function RequestsPage() {
     queryFn: () => previewRequestRouting(),
     enabled: canSubmit,
   });
+
+  const requestedQueueTab = normalizeQueueTab(search.queue);
+  const [queueTab, setQueueTab] = useState<RequestQueueTab | null>(requestedQueueTab);
+
+  useEffect(() => {
+    if (requestedQueueTab) setQueueTab(requestedQueueTab);
+  }, [requestedQueueTab]);
+
+  const queueCounts = useMemo(() => {
+    const items = queue?.requests ?? [];
+    return {
+      reporting_mine: items.filter((r) =>
+        matchesRequestQueueTab({
+          tab: "reporting_mine",
+          requestStatus: r.status,
+          reportingAuth: r.reportingAuth,
+          hrAuth: r.hrAuth,
+        }),
+      ).length,
+      hr_final: items.filter((r) =>
+        matchesRequestQueueTab({
+          tab: "hr_final",
+          requestStatus: r.status,
+          reportingAuth: r.reportingAuth,
+          hrAuth: r.hrAuth,
+        }),
+      ).length,
+      all: items.length,
+      completed: items.filter((r) =>
+        matchesRequestQueueTab({
+          tab: "completed",
+          requestStatus: r.status,
+          reportingAuth: r.reportingAuth,
+          hrAuth: r.hrAuth,
+        }),
+      ).length,
+    };
+  }, [queue]);
+
+  const activeQueueTab: RequestQueueTab =
+    queueTab ??
+    (queueCounts.reporting_mine > 0
+      ? "reporting_mine"
+      : queueCounts.hr_final > 0
+        ? "hr_final"
+        : "all");
+
+  const visibleQueueRequests = useMemo(
+    () =>
+      (queue?.requests ?? []).filter((r) =>
+        matchesRequestQueueTab({
+          tab: activeQueueTab,
+          requestStatus: r.status,
+          reportingAuth: r.reportingAuth,
+          hrAuth: r.hrAuth,
+        }),
+      ),
+    [queue, activeQueueTab],
+  );
 
   const today = todayIso();
   const [form, setForm] = useState({
@@ -248,7 +340,7 @@ function RequestsPage() {
       });
       toast.success(
         result.overall === "pending"
-          ? `${tier.toUpperCase()} decision recorded — still waiting on the other approver.`
+          ? `${stageTitle(tier)} approval recorded — still awaiting the other stage.`
           : `Request ${result.overall}.`,
       );
       setConfirmReject(null);
@@ -329,121 +421,289 @@ function RequestsPage() {
 
           {canViewQueue ? (
             <Card data-focus-id="section-approvals">
-              <CardHeader>
-                <CardTitle className="text-base">
-                  {actor.can("requests:approve:lead") || actor.can("requests:approve:hr")
-                    ? "Approval queue"
-                    : "Organisation requests (read-only)"}
-                </CardTitle>
-                <CardDescription>
-                  Lead and HR decisions are independent — both are required for staff requests.
-                </CardDescription>
+              <CardHeader className="space-y-3">
+                <div>
+                  <CardTitle className="text-base">
+                    {actor.can("requests:approve:lead") ||
+                    actor.can("requests:approve:hr") ||
+                    queueCounts.reporting_mine > 0
+                      ? "HR & Reporting Approval Queue"
+                      : "Organisation requests (read-only)"}
+                  </CardTitle>
+                  <CardDescription>
+                    Stage 1 (Reporting Approval) completes first, followed by Stage 2 (HR Final Approval). Each stage decision is recorded independently.
+                  </CardDescription>
+                </div>
+
+                <Tabs
+                  value={activeQueueTab}
+                  onValueChange={(v) => setQueueTab(v as RequestQueueTab)}
+                >
+                  <TabsList className="flex h-auto flex-wrap justify-start gap-1">
+                    <TabsTrigger value="reporting_mine" className="text-xs">
+                      Reporting Approvals Assigned to Me ({queueCounts.reporting_mine})
+                    </TabsTrigger>
+                    <TabsTrigger value="hr_final" className="text-xs">
+                      Final HR Approvals ({queueCounts.hr_final})
+                    </TabsTrigger>
+                    <TabsTrigger value="all" className="text-xs">
+                      All Authorized Requests ({queueCounts.all})
+                    </TabsTrigger>
+                    <TabsTrigger value="completed" className="text-xs">
+                      Completed ({queueCounts.completed})
+                    </TabsTrigger>
+                  </TabsList>
+                </Tabs>
               </CardHeader>
-              <CardContent className="space-y-3">
-                {(queue?.requests ?? []).length === 0 ? (
-                  <p className="text-sm text-muted-foreground">No requests in your visible scope.</p>
+              <CardContent className="space-y-4">
+                {visibleQueueRequests.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    No requests match the selected queue filter.
+                  </p>
                 ) : null}
-                {(queue?.requests ?? []).map((request) => {
+                {visibleQueueRequests.map((request) => {
                   const approvals = request.approvals as unknown as ApprovalRow[];
+                  const stage1 = approvals.find((a) => a.tier === "lead");
+                  const stage2 = approvals.find((a) => a.tier === "hr");
                   const person = request.profiles as { full_name?: string } | null;
                   const typeLabel =
                     REQUEST_TYPE_LABELS[request.request_type] ?? request.request_type;
-                  const myTiers = approvals.filter(
-                    (a) =>
-                      a.decision === "pending" &&
-                      ((a.tier === "lead" &&
-                        queue?.canLead &&
-                        (a.approver_id === actor.userId || queue?.canEscalateLead)) ||
-                        (a.tier === "hr" && queue?.canHr)),
-                  );
+
                   return (
                     <div
                       key={request.id}
                       data-focus-id={request.id}
-                      className="space-y-2.5 rounded-md border p-3 text-sm"
+                      className="space-y-3 rounded-lg border p-3.5 text-sm"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="font-medium">
-                          {person?.full_name ?? "Employee"} · {typeLabel} ·{" "}
-                          <span className="tabular-nums">
-                            {request.start_date} → {request.end_date}
-                          </span>
-                        </p>
+                        <div>
+                          <p className="font-medium">
+                            {person?.full_name ?? "Employee"} · {typeLabel} ·{" "}
+                            <span className="tabular-nums">
+                              {request.start_date} → {request.end_date}
+                            </span>
+                          </p>
+                          <p className="mt-0.5 text-xs text-muted-foreground">{request.reason}</p>
+                        </div>
                         <Badge variant={requestBadgeVariant(request.status)}>
                           {REQUEST_STATUS_LABELS[request.status] ?? request.status}
                         </Badge>
                       </div>
-                      <p className="text-muted-foreground">{request.reason}</p>
-                      <ApprovalTrail approvals={approvals} />
-                      {myTiers.map((tier) => {
-                        const isEscalation =
-                          tier.tier === "lead" &&
-                          tier.approver_id !== actor.userId &&
-                          Boolean(queue?.canEscalateLead);
-                        const noteKey = `${request.id}-${tier.tier}`;
-                        return (
-                          <div
-                            key={tier.id}
-                            className="space-y-2 rounded-md bg-muted/30 p-2.5 pt-2"
-                          >
-                            {isEscalation ? (
-                              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                                <Badge variant="info">Escalation authority</Badge>
+
+                      {request.isDualStageOwner && request.status === "pending" ? (
+                        <div className="flex items-start gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground">
+                          <Info className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                          <span>
+                            You are responsible for both reporting and HR approval. Complete each stage separately.
+                          </span>
+                        </div>
+                      ) : null}
+
+                      {request.isLegacyOutOfOrder ? (
+                        <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                          <span>
+                            HR final approval was recorded earlier while Reporting Approval remained pending. Complete Stage 1 (Reporting Approval) to finalize this request without altering earlier timestamps.
+                          </span>
+                        </div>
+                      ) : null}
+
+                      <div className="grid gap-3 md:grid-cols-2">
+                        {stage1 ? (
+                          <div className="space-y-2.5 rounded-md border border-border/80 bg-muted/20 p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                                1. Reporting Approval
+                              </span>
+                              <Badge
+                                variant={
+                                  stage1.decision === "approved"
+                                    ? "success"
+                                    : stage1.decision === "rejected"
+                                      ? "destructive"
+                                      : "warning"
+                                }
+                              >
+                                {decisionPhrase("lead", stage1.decision)}
+                              </Badge>
+                            </div>
+
+                            <div className="space-y-1 text-xs">
+                              <p className="flex items-center gap-1.5 text-muted-foreground">
+                                <UserCheck className="size-3.5 shrink-0" />
                                 <span>
-                                  Assigned lead: {tier.approver?.full_name ?? "Unassigned"}
+                                  Assigned to:{" "}
+                                  <strong className="font-medium text-foreground">
+                                    {formatApproverWithRole(stage1.approver, "Reporting Person")}
+                                  </strong>
                                 </span>
-                              </div>
-                            ) : null}
-                            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end">
-                              <div className="space-y-1 sm:min-w-48 sm:flex-1">
+                              </p>
+                              {stage1.decision !== "pending" ? (
+                                <p className="text-muted-foreground">
+                                  {decisionPhrase("lead", stage1.decision)} by{" "}
+                                  <span className="font-medium text-foreground">
+                                    {stage1.decider?.full_name ?? "—"}
+                                  </span>{" "}
+                                  on {formatIst(stage1.decided_at)}
+                                  {stage1.note ? ` · “${stage1.note}”` : ""}
+                                </p>
+                              ) : null}
+                            </div>
+
+                            {request.reportingAuth.canAct ? (
+                              <div className="space-y-2 border-t border-border/60 pt-2">
+                                {request.reportingAuth.isEscalation ? (
+                                  <Badge variant="info" className="text-[10px]">
+                                    Escalation authority
+                                  </Badge>
+                                ) : null}
                                 <Label
-                                  htmlFor={`req-note-${noteKey}`}
+                                  htmlFor={`req-note-${request.id}-lead`}
                                   className="text-xs text-muted-foreground"
                                 >
-                                  {tier.tier.toUpperCase()} decision note
+                                  Reporting Approval note
                                 </Label>
                                 <Input
-                                  id={`req-note-${noteKey}`}
-                                  placeholder={`${tier.tier.toUpperCase()} note (recommended if rejecting)`}
-                                  value={notes[noteKey] ?? ""}
+                                  id={`req-note-${request.id}-lead`}
+                                  placeholder="Optional comment (recommended if rejecting)"
+                                  value={notes[`${request.id}-lead`] ?? ""}
                                   onChange={(e) =>
                                     setNotes({
                                       ...notes,
-                                      [noteKey]: e.target.value,
+                                      [`${request.id}-lead`]: e.target.value,
                                     })
                                   }
                                 />
+                                <div className="flex flex-wrap gap-2">
+                                  <Button
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() => decide(request.id, "lead", "approved")}
+                                  >
+                                    Approve as Reporting Person
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="destructive"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      setConfirmReject({
+                                        requestId: request.id,
+                                        tier: "lead",
+                                        personName: person?.full_name ?? "this employee",
+                                        label: `${typeLabel} (${request.start_date} → ${request.end_date})`,
+                                      })
+                                    }
+                                  >
+                                    Reject as Reporting Person
+                                  </Button>
+                                </div>
                               </div>
-                              <div className="flex flex-wrap gap-2">
-                                <Button
-                                  size="sm"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    decide(request.id, tier.tier as "lead" | "hr", "approved")
-                                  }
+                            ) : stage1.decision === "pending" && request.reportingAuth.reason ? (
+                              <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                <Clock className="size-3 shrink-0" />
+                                {request.reportingAuth.reason}
+                              </p>
+                            ) : null}
+                          </div>
+                        ) : null}
+
+                        {stage2 ? (
+                          <div className="space-y-2.5 rounded-md border border-border/80 bg-muted/20 p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                                {stage1 ? "2. HR Final Approval" : "1. HR Final Approval"}
+                              </span>
+                              <Badge
+                                variant={
+                                  stage2.decision === "approved"
+                                    ? "success"
+                                    : stage2.decision === "rejected"
+                                      ? "destructive"
+                                      : "warning"
+                                }
+                              >
+                                {decisionPhrase("hr", stage2.decision)}
+                              </Badge>
+                            </div>
+
+                            <div className="space-y-1 text-xs">
+                              <p className="flex items-center gap-1.5 text-muted-foreground">
+                                <CheckCircle2 className="size-3.5 shrink-0" />
+                                <span>
+                                  Assigned to:{" "}
+                                  <strong className="font-medium text-foreground">
+                                    {stage2.approver
+                                      ? formatApproverWithRole(stage2.approver, "HR")
+                                      : "Authorized HR Approver"}
+                                  </strong>
+                                </span>
+                              </p>
+                              {stage2.decision !== "pending" ? (
+                                <p className="text-muted-foreground">
+                                  {decisionPhrase("hr", stage2.decision)} by{" "}
+                                  <span className="font-medium text-foreground">
+                                    {stage2.decider?.full_name ?? "—"}
+                                  </span>{" "}
+                                  on {formatIst(stage2.decided_at)}
+                                  {stage2.note ? ` · “${stage2.note}”` : ""}
+                                </p>
+                              ) : null}
+                            </div>
+
+                            {request.hrAuth.canAct ? (
+                              <div className="space-y-2 border-t border-border/60 pt-2">
+                                <Label
+                                  htmlFor={`req-note-${request.id}-hr`}
+                                  className="text-xs text-muted-foreground"
                                 >
-                                  Approve as {tier.tier.toUpperCase()}
-                                </Button>
-                                <Button
-                                  size="sm"
-                                  variant="destructive"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    setConfirmReject({
-                                      requestId: request.id,
-                                      tier: tier.tier as "lead" | "hr",
-                                      personName: person?.full_name ?? "this employee",
-                                      label: `${typeLabel} (${request.start_date} → ${request.end_date})`,
+                                  HR Final Approval note
+                                </Label>
+                                <Input
+                                  id={`req-note-${request.id}-hr`}
+                                  placeholder="Optional HR comment (recommended if rejecting)"
+                                  value={notes[`${request.id}-hr`] ?? ""}
+                                  onChange={(e) =>
+                                    setNotes({
+                                      ...notes,
+                                      [`${request.id}-hr`]: e.target.value,
                                     })
                                   }
-                                >
-                                  Reject
-                                </Button>
+                                />
+                                <div className="flex flex-wrap gap-2">
+                                  <Button
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() => decide(request.id, "hr", "approved")}
+                                  >
+                                    Approve as HR
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="destructive"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      setConfirmReject({
+                                        requestId: request.id,
+                                        tier: "hr",
+                                        personName: person?.full_name ?? "this employee",
+                                        label: `${typeLabel} (${request.start_date} → ${request.end_date})`,
+                                      })
+                                    }
+                                  >
+                                    Reject as HR
+                                  </Button>
+                                </div>
                               </div>
-                            </div>
+                            ) : stage2.decision === "pending" && request.hrAuth.reason ? (
+                              <p className="flex items-center gap-1.5 rounded bg-muted/50 px-2 py-1.5 text-[11px] text-muted-foreground">
+                                <Clock className="size-3 shrink-0" />
+                                {request.hrAuth.reason}
+                              </p>
+                            ) : null}
                           </div>
-                        );
-                      })}
+                        ) : null}
+                      </div>
                     </div>
                   );
                 })}
@@ -472,7 +732,9 @@ function RequestsPage() {
                 <p className="rounded-md border bg-muted/40 p-3 text-xs text-muted-foreground">
                   Approval path:{" "}
                   <span className="font-medium text-foreground">
-                    {routing.leadName ? `1. ${routing.leadName} (Lead) → 2. HR` : "1. HR"}
+                    {routing.leadName
+                      ? `1. ${routing.leadName} (Reporting Person${routing.leadRoleLabel ? ` · ${routing.leadRoleLabel}` : ""}) → 2. HR Final Approval`
+                      : "1. HR Final Approval"}
                   </span>
                 </p>
               ) : null}
@@ -569,7 +831,7 @@ function RequestsPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              Reject request as {confirmReject?.tier.toUpperCase()}?
+              Reject request as {confirmReject ? stageTitle(confirmReject.tier) : ""}?
             </AlertDialogTitle>
             <AlertDialogDescription>
               You are rejecting{" "}

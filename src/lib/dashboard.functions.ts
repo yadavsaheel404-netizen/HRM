@@ -17,7 +17,12 @@ import {
   calculateRecruitmentKpis,
   createEmptyRecruitmentKpis,
 } from "./recruitment/pipeline";
-import { needsReportingLead } from "./request-routing";
+import {
+  evaluateStageAuthorization,
+  needsReportingLead,
+  type ApprovalDecisionValue,
+  type RequestApprovalSummary,
+} from "./request-routing";
 import {
   isMissingSchemaResourceError,
   resolveSupervisorScope,
@@ -746,20 +751,38 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
         approver_id: string | null;
         decision: string;
       }[];
-      const hasPendingLead = approvals.some(
-        (a) => a.tier === "lead" && a.decision === "pending",
-      );
-      const hasPendingHr = approvals.some(
-        (a) => a.tier === "hr" && a.decision === "pending",
-      );
+      const stageSummaries: RequestApprovalSummary[] = approvals.map((a) => ({
+        tier: a.tier as "lead" | "hr",
+        approverId: a.approver_id,
+        decision: a.decision as ApprovalDecisionValue,
+      }));
+      const canEscalateRow =
+        supervisorScope.isOrgWide || supervisorScope.scopedUserIds.has(req.user_id);
 
-      if (
-        hasPendingLead &&
-        actor.permissions.includes("requests:approve:lead") &&
-        (supervisorScope.isOrgWide || supervisorScope.scopedUserIds.has(req.user_id))
-      ) {
+      const reportingAuth = evaluateStageAuthorization({
+        actorUserId: userId,
+        actorRoles: actor.roles,
+        actorPermissions: actor.permissions,
+        requestUserId: req.user_id,
+        requestStatus: req.status,
+        approvals: stageSummaries,
+        tier: "lead",
+        canEscalateSupervisor: canEscalateRow,
+      });
+      const hrAuth = evaluateStageAuthorization({
+        actorUserId: userId,
+        actorRoles: actor.roles,
+        actorPermissions: actor.permissions,
+        requestUserId: req.user_id,
+        requestStatus: req.status,
+        approvals: stageSummaries,
+        tier: "hr",
+        canEscalateSupervisor: false,
+      });
+
+      if (reportingAuth.canAct) {
         scopedRequests.push({ ...req, actionableTier: "lead" });
-      } else if (hasPendingHr && actor.permissions.includes("requests:approve:hr")) {
+      } else if (hrAuth.canAct) {
         scopedRequests.push({ ...req, actionableTier: "hr" });
       }
     }
@@ -820,9 +843,9 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
           category: isHrStage ? "request_hr" : "request_lead",
           title: `${nameOf(resolvedNames, req.user_id)} — ${req.request_type.replace(/_/g, " ").toUpperCase()}`,
           subtitle: `${req.start_date}${req.end_date !== req.start_date ? ` → ${req.end_date}` : ""}`,
-          badge: isHrStage ? "HR Approval" : "Lead Approval",
+          badge: isHrStage ? "HR Approval" : "Reporting Approval",
           tone: "info",
-          href: "/requests",
+          href: `/requests?section=approvals&requestId=${req.id}&queue=${isHrStage ? "hr_final" : "reporting_mine"}`,
           createdAt: req.created_at,
         });
       }

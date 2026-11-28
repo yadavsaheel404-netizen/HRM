@@ -7,6 +7,7 @@ import {
   Bell,
   Briefcase,
   CalendarClock,
+  CalendarDays,
   CheckCheck,
   CheckSquare,
   ChevronRight,
@@ -67,6 +68,8 @@ function NotificationTypeIcon({ kind }: { kind: NotificationIconKind }) {
       return <Award className={cn(cls, "text-red-600")} aria-hidden="true" />;
     case "records":
       return <Archive className={cn(cls, "text-zinc-600")} aria-hidden="true" />;
+    case "calendar":
+      return <CalendarDays className={cn(cls, "text-primary")} aria-hidden="true" />;
     default:
       return <Bell className={cn(cls, "text-primary")} aria-hidden="true" />;
   }

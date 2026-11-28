@@ -15,7 +15,7 @@ import { Logo } from "@/components/brand/logo";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
 import { supabase } from "@/integrations/supabase/client";
-import { describeUnknownError } from "@/lib/describe-error";
+import { describeUserFacingError } from "@/lib/describe-error";
 
 function NotFoundComponent() {
   return (
@@ -45,9 +45,9 @@ function NotFoundComponent() {
 }
 
 function ErrorComponent({ error, reset }: ErrorComponentProps) {
-  console.error(error);
+  console.error("[route-error]", error);
   const router = useRouter();
-  const detail = describeUnknownError(error);
+  const { userMessage, diagnosticCode } = describeUserFacingError(error);
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-background px-4 text-center">
@@ -59,12 +59,17 @@ function ErrorComponent({ error, reset }: ErrorComponentProps) {
         <p className="text-sm leading-relaxed text-muted-foreground">
           Something went wrong while rendering this screen. You can retry or return to the dashboard.
         </p>
-        <p
+        <div
           role="alert"
-          className="mt-3 break-words rounded-md border border-border bg-muted px-3 py-2 text-left font-mono text-xs text-muted-foreground"
+          className="mt-3 space-y-1 break-words rounded-md border border-border bg-muted px-3 py-2 text-left text-xs text-muted-foreground"
         >
-          {detail}
-        </p>
+          <p className="text-foreground">{userMessage}</p>
+          {diagnosticCode ? (
+            <p className="font-mono text-[11px] text-muted-foreground">
+              Reference: {diagnosticCode}
+            </p>
+          ) : null}
+        </div>
       </div>
 
       <div className="flex flex-wrap justify-center gap-2">

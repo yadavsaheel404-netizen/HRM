@@ -20,6 +20,7 @@ import {
 import { downloadCsv, toCsv } from "@/lib/csv";
 import { downloadXlsx, reportFileName } from "@/lib/xlsx-export";
 import { ATTENDANCE_WORK_MODE_LABELS } from "@/lib/enums";
+import { getAttendanceCycleByKey, listAttendanceCycles } from "@/lib/calendar/company-calendar";
 import { canExportReports } from "@/lib/permissions";
 import { buildAttendanceReport, getReportFilterOptions } from "@/lib/reports.functions";
 import { startOfMonthIso, todayIso } from "@/lib/timezone";
@@ -165,6 +166,8 @@ function ReportsPage() {
   const pageStart = safePage * PAGE_SIZE;
   const pagedRows = preview ? preview.slice(pageStart, pageStart + PAGE_SIZE) : [];
 
+  const cycleOptions = listAttendanceCycles(todayIso(), 12, 1);
+
   return (
     <AppShell
       title="Attendance reports"
@@ -173,10 +176,38 @@ function ReportsPage() {
       <div className="space-y-6">
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Export options</CardTitle>
-            <CardDescription>
-              The date range is required; every other filter is optional.
-            </CardDescription>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-base">Export options</CardTitle>
+                <CardDescription>
+                  Select any 27–26 attendance cycle or custom date range; every other filter is optional.
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2">
+                <Label htmlFor="report-cycle-preset" className="text-xs text-muted-foreground">
+                  27–26 Cycle Preset
+                </Label>
+                <select
+                  id="report-cycle-preset"
+                  className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (!e.target.value) return;
+                    const cyc = getAttendanceCycleByKey(e.target.value);
+                    setFrom(cyc.startDate);
+                    setTo(cyc.endDate);
+                    resetPreview();
+                  }}
+                >
+                  <option value="">Choose 27–26 cycle…</option>
+                  {cycleOptions.map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {c.label} ({c.shortLabel})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
           </CardHeader>
           <CardContent className="grid gap-4 md:grid-cols-3">
             <div className="space-y-1.5">

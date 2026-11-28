@@ -137,13 +137,41 @@ export async function runAutomation(trigger: string): Promise<AutomationResult> 
   const from = daysAgoIso(settings.lookback_days, now);
 
   try {
-    // ---- Calendar: never flag a week-off or holiday. ------------------
+    // ---- Calendar: default Mon-Fri working, Sat/Sun weekly off + org overrides. ----
+    const { resolveCalendarDay } = await import("./calendar/company-calendar");
     const { data: calendar } = await supabaseAdmin
       .from("org_calendar_days")
-      .select("calendar_date")
+      .select("id, calendar_date, kind, label, project_id, source, created_at")
+      .is("project_id", null)
       .gte("calendar_date", from)
       .lte("calendar_date", today);
-    const nonWorking = new Set((calendar ?? []).map((c) => c.calendar_date));
+
+    const orgOverrides = (calendar ?? []).map((c) => ({
+      id: c.id,
+      calendarDate: c.calendar_date,
+      kind: (c.kind === "working_day" || c.kind === "weekly_off" ? c.kind : "holiday") as
+        | "working_day"
+        | "weekly_off"
+        | "holiday",
+      label: c.label ?? null,
+      reason: null,
+      notes: null,
+      scopeType: "organization" as const,
+      departmentId: null,
+      projectId: c.project_id ?? null,
+      workType: null,
+      effectivePolicy: "standard_10_00_ist",
+      source: c.source ?? "manual",
+      updatedBy: null,
+      updatedByName: null,
+      updatedAt: c.created_at ?? null,
+      createdAt: c.created_at ?? null,
+    }));
+
+    const isOrgNonWorkingDate = (dateIso: string) => {
+      const resolved = resolveCalendarDay(dateIso, orgOverrides);
+      return resolved.effectiveKind === "holiday" || resolved.effectiveKind === "weekly_off";
+    };
 
     // ---- Live attendance days in the window. --------------------------
     const { data: days } = await supabaseAdmin
@@ -164,7 +192,7 @@ export async function runAutomation(trigger: string): Promise<AutomationResult> 
       istNow.hours > (cutH ?? 11) ||
       (istNow.hours === (cutH ?? 11) && istNow.minutes >= (cutM ?? 0));
 
-    if (cutoffPassed && !nonWorking.has(today)) {
+    if (cutoffPassed && !isOrgNonWorkingDate(today)) {
       const { data: expected } = await supabaseAdmin
         .from("project_allocations")
         .select("user_id")
@@ -224,7 +252,7 @@ export async function runAutomation(trigger: string): Promise<AutomationResult> 
     const eodByDay = new Map((eods ?? []).map((e) => [e.day_id, e]));
 
     for (const day of liveDays) {
-      if (nonWorking.has(day.work_date) || day.exception_type !== "none") continue;
+      if (isOrgNonWorkingDate(day.work_date) || day.exception_type !== "none") continue;
       const dayEntries = (entries ?? []).filter((e) => e.day_id === day.id);
 
       // Rule 2: hourly task-entry reminder (open day, stale logging).

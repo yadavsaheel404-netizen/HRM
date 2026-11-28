@@ -7,13 +7,41 @@ import { writeAudit } from "./audit.server";
 import { notify } from "./daily-queries.server";
 import { isRequestType, type RequestTypeValue } from "./enums";
 import {
+  evaluateStageAuthorization,
+  isDualStageApproverForRequest,
+  isLegacyOutOfOrderApproval,
   NO_REPORTING_LEAD_MESSAGE,
   resolveRequestStatus,
   routeRequest,
+  type ApprovalDecisionValue,
+  type RequestApprovalSummary,
 } from "./request-routing";
 import { loadProfileNames, nameOf } from "./profile-names.server";
 import { evalCanReviewOrEscalateSafe, resolveSupervisorScope } from "./schema-compat.server";
-import type { AppRole } from "./permissions";
+import { ROLE_LABELS, resolvePrimaryRole, type AppRole } from "./permissions";
+import { excludeProtectedAccounts } from "./work-type";
+
+async function loadPrimaryRoleLabels(userIds: readonly (string | null | undefined)[]): Promise<Map<string, string>> {
+  const clean = [...new Set(userIds.filter((id): id is string => Boolean(id)))];
+  const map = new Map<string, string>();
+  if (clean.length === 0) return map;
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const { data } = await supabaseAdmin
+    .from("user_roles")
+    .select("user_id, role")
+    .in("user_id", clean);
+  const grouped = new Map<string, AppRole[]>();
+  for (const row of data ?? []) {
+    const list = grouped.get(row.user_id) ?? [];
+    list.push(row.role as AppRole);
+    grouped.set(row.user_id, list);
+  }
+  for (const [uid, roles] of grouped.entries()) {
+    const primary = resolvePrimaryRole(roles);
+    map.set(uid, ROLE_LABELS[primary] ?? primary);
+  }
+  return map;
+}
 
 /**
  * The reporting lead who must approve this person's requests, resolved with the
@@ -77,13 +105,16 @@ export const previewRequestRouting = createServerFn({ method: "GET" })
       submitterRoles: (roleRows ?? []).map((r) => r.role as AppRole),
       reportingLeadId: leadId,
     });
-    const names = leadId ? await loadProfileNames(supabase, [leadId]) : null;
+    const [names, roleLabels] = leadId
+      ? await Promise.all([loadProfileNames(supabase, [leadId]), loadPrimaryRoleLabels([leadId])])
+      : [null, new Map<string, string>()];
     return {
       blocked: route.blocked,
       blockedReason: route.blockedReason ?? null,
       reason: route.reason,
       tiers: route.tiers,
       leadName: leadId && names ? (names.get(leadId)?.fullName ?? null) : null,
+      leadRoleLabel: leadId ? (roleLabels.get(leadId) ?? null) : null,
     };
   });
 
@@ -141,35 +172,52 @@ export const submitRequest = createServerFn({ method: "POST" })
     );
     if (approvalError) throw approvalError;
 
-    // Notify every decision-maker who is required for this request.
-    const recipients = new Set<string>();
-    if (route.tiers.includes("lead") && route.leadApproverId) recipients.add(route.leadApproverId);
-    if (route.tiers.includes("hr")) {
+    // Notify ONLY the Stage 1 reporting approver first when two-stage routing applies
+    // (including HR when assigned as reporting person). Stage 2 HR approvers are
+    // notified once Stage 1 approves, avoiding premature out-of-order approvals.
+    let notified = 0;
+    const typeLabel = data.requestType.replace(/_/g, " ");
+    if (route.tiers.includes("lead") && route.leadApproverId) {
+      if (route.leadApproverId !== userId) {
+        const ok = await notify(supabase, {
+          userId: route.leadApproverId,
+          actorId: userId,
+          type: "request.submitted",
+          title: `${profile?.full_name ?? "A team member"} submitted a ${typeLabel} request (Reporting Approval)`,
+          body: `${data.startDate} → ${data.endDate}: ${data.reason.trim()}`,
+          entityType: "request",
+          entityId: request.id,
+          section: "approvals",
+          actionLabel: "Review as Reporting Person",
+          actionUrl: `/requests?section=approvals&requestId=${request.id}&queue=reporting_mine`,
+          metadata: { requestType: data.requestType, employeeId: userId, stage: "reporting_person" },
+        });
+        if (ok) notified += 1;
+      }
+    } else if (route.tiers.includes("hr")) {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const { data: hrRows } = await supabaseAdmin
         .from("user_roles")
         .select("user_id")
         .in("role", ["hr", "admin", "super_admin"]);
-      for (const row of hrRows ?? []) recipients.add(row.user_id);
-    }
-    recipients.delete(userId);
-
-    let notified = 0;
-    for (const recipient of recipients) {
-      const ok = await notify(supabase, {
-        userId: recipient,
-        actorId: userId,
-        type: "request.submitted",
-        title: `${profile?.full_name ?? "A team member"} submitted a ${data.requestType.replace("_", " ")} request`,
-        body: `${data.startDate} → ${data.endDate}: ${data.reason.trim()}`,
-        entityType: "request",
-        entityId: request.id,
-        section: "approvals",
-        actionLabel: "Review Request",
-        actionUrl: `/requests?section=approvals&requestId=${request.id}`,
-        metadata: { requestType: data.requestType, employeeId: userId },
-      });
-      if (ok) notified += 1;
+      const recipients = new Set((hrRows ?? []).map((r) => r.user_id));
+      recipients.delete(userId);
+      for (const recipient of recipients) {
+        const ok = await notify(supabase, {
+          userId: recipient,
+          actorId: userId,
+          type: "request.hr_stage_ready",
+          title: `${profile?.full_name ?? "A team member"} submitted a ${typeLabel} request (HR Approval)`,
+          body: `${data.startDate} → ${data.endDate}: ${data.reason.trim()}`,
+          entityType: "request",
+          entityId: request.id,
+          section: "approvals",
+          actionLabel: "Review as HR",
+          actionUrl: `/requests?section=approvals&requestId=${request.id}&queue=hr_final`,
+          metadata: { requestType: data.requestType, employeeId: userId, stage: "hr_final" },
+        });
+        if (ok) notified += 1;
+      }
     }
 
     await writeAudit(supabase, {
@@ -195,23 +243,34 @@ async function loadRequestBundle(
 
   // Names come from profile_names() so an approver's name never renders blank
   // just because the viewer lacks direct access to that profile row.
-  const names = await loadProfileNames(
-    supabase,
-    (data ?? []).flatMap((row) => [row.approver_id, row.decided_by]),
-  );
+  const personIds = (data ?? []).flatMap((row) => [row.approver_id, row.decided_by]);
+  const [names, roleLabels] = await Promise.all([
+    loadProfileNames(supabase, personIds),
+    loadPrimaryRoleLabels(personIds),
+  ]);
 
   const grouped: Record<
     string,
     (NonNullable<typeof data>[number] & {
-      approver: { full_name: string } | null;
-      decider: { full_name: string } | null;
+      approver: { full_name: string; role_label: string | null } | null;
+      decider: { full_name: string; role_label: string | null } | null;
     })[]
   > = {};
   for (const row of data ?? []) {
     (grouped[row.request_id] ??= []).push({
       ...row,
-      approver: row.approver_id ? { full_name: nameOf(names, row.approver_id) } : null,
-      decider: row.decided_by ? { full_name: nameOf(names, row.decided_by) } : null,
+      approver: row.approver_id
+        ? {
+            full_name: nameOf(names, row.approver_id),
+            role_label: roleLabels.get(row.approver_id) ?? null,
+          }
+        : null,
+      decider: row.decided_by
+        ? {
+            full_name: nameOf(names, row.decided_by),
+            role_label: roleLabels.get(row.decided_by) ?? null,
+          }
+        : null,
     });
   }
   return grouped;
@@ -232,24 +291,35 @@ export const listMyRequests = createServerFn({ method: "GET" })
     return (requests ?? []).map((r) => ({ ...r, approvals: approvals[r.id] ?? [] }));
   });
 
-/** Everything the caller can act on or oversee. */
+/** Everything the caller can act on or oversee, with explicit stage authorization. */
 export const listRequestQueue = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+
     const actor = await loadActor(supabase, userId);
     const canLead = actor.permissions.includes("requests:approve:lead");
     const canHr = actor.permissions.includes("requests:approve:hr");
     const myRoles = actor.roles;
-    const canEscalateLead =
-      myRoles.includes("super_admin") ||
-      myRoles.includes("admin") ||
-      myRoles.includes("manager");
+    const isAdminEscalator = myRoles.includes("super_admin") || myRoles.includes("admin");
+    const canEscalateLead = isAdminEscalator || myRoles.includes("manager");
 
-    const [scope, { data: rawRequests, error }] = await Promise.all([
+    const [
+      readScope,
+      leadSupervisorScope,
+      protectedIds,
+      { data: myAssignedRows },
+      { data: rawRequests, error },
+    ] = await Promise.all([
       actor.permissions.includes("requests:read:all")
         ? Promise.resolve(null)
         : resolveSupervisorScope(supabase, userId, actor.roles),
+      canLead && !isAdminEscalator
+        ? resolveSupervisorScope(supabase, userId, actor.roles)
+        : Promise.resolve(null),
+      myRoles.includes("super_admin") ? Promise.resolve(new Set<string>()) : loadProtectedAccountIds(supabase),
+      supabase.from("request_approvals").select("request_id").eq("approver_id", userId),
       supabase
         .from("requests")
         .select(REQUEST_SELECT)
@@ -259,28 +329,77 @@ export const listRequestQueue = createServerFn({ method: "GET" })
     ]);
     if (error) throw error;
 
-    const requests = scope
-      ? (rawRequests ?? []).filter((r) => scope.scopedUserIds.has(r.user_id))
-      : (rawRequests ?? []);
+    const assignedRequestIds = new Set((myAssignedRows ?? []).map((r) => r.request_id));
+    const visibleRaw = excludeProtectedAccounts(rawRequests ?? [], protectedIds);
+    const requests = readScope
+      ? visibleRaw.filter(
+          (r) => readScope.scopedUserIds.has(r.user_id) || assignedRequestIds.has(r.id),
+        )
+      : visibleRaw;
 
     const [approvals, names] = await Promise.all([
       loadRequestBundle(supabase, requests.map((r) => r.id)),
       loadProfileNames(supabase, requests.map((r) => r.user_id)),
     ]);
+
     return {
       canLead,
       canHr,
       canEscalateLead,
-      requests: requests.map((r) => ({
-        ...r,
-        profiles: {
-          full_name: nameOf(names, r.user_id),
-          designation: names.get(r.user_id)?.designation ?? null,
-        },
-        approvals: approvals[r.id] ?? [],
-      })),
-    };
+      requests: requests.map((r) => {
+        const reqApprovals = approvals[r.id] ?? [];
+        const stageSummaries: RequestApprovalSummary[] = reqApprovals.map((a) => ({
+          tier: a.tier as "lead" | "hr",
+          approverId: a.approver_id,
+          decision: a.decision as ApprovalDecisionValue,
+          decidedBy: a.decided_by,
+        }));
+        const canEscalateForRow =
+          isAdminEscalator || Boolean(leadSupervisorScope?.scopedUserIds.has(r.user_id));
 
+        const reportingAuth = evaluateStageAuthorization({
+          actorUserId: userId,
+          actorRoles: actor.roles,
+          actorPermissions: actor.permissions,
+          requestUserId: r.user_id,
+          requestStatus: r.status,
+          approvals: stageSummaries,
+          tier: "lead",
+          canEscalateSupervisor: canEscalateForRow,
+        });
+        const hrAuth = evaluateStageAuthorization({
+          actorUserId: userId,
+          actorRoles: actor.roles,
+          actorPermissions: actor.permissions,
+          requestUserId: r.user_id,
+          requestStatus: r.status,
+          approvals: stageSummaries,
+          tier: "hr",
+          canEscalateSupervisor: false,
+        });
+        const isDualStageOwner = isDualStageApproverForRequest({
+          actorUserId: userId,
+          actorRoles: actor.roles,
+          actorPermissions: actor.permissions,
+          requestUserId: r.user_id,
+          approvals: stageSummaries,
+        });
+        const isLegacyOutOfOrder = isLegacyOutOfOrderApproval(stageSummaries);
+
+        return {
+          ...r,
+          profiles: {
+            full_name: nameOf(names, r.user_id),
+            designation: names.get(r.user_id)?.designation ?? null,
+          },
+          approvals: reqApprovals,
+          reportingAuth,
+          hrAuth,
+          isDualStageOwner,
+          isLegacyOutOfOrder,
+        };
+      }),
+    };
   });
 
 async function applyApprovedRequest(request: {
@@ -359,41 +478,49 @@ export const decideRequest = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    await requirePermission(
-      supabase,
-      userId,
-      data.tier === "lead" ? "requests:approve:lead" : "requests:approve:hr",
-    );
+    const actor = await loadActor(supabase, userId);
 
-    const [{ data: reqRow, error: reqLoadError }, { data: existing, error: loadError }] =
+    const [{ data: reqRow, error: reqLoadError }, { data: existingAll, error: loadError }] =
       await Promise.all([
-        supabase.from("requests").select("id, user_id").eq("id", data.requestId).maybeSingle(),
+        supabase.from("requests").select("id, user_id, status").eq("id", data.requestId).maybeSingle(),
         supabase
           .from("request_approvals")
           .select(APPROVAL_SELECT)
-          .eq("request_id", data.requestId)
-          .eq("tier", data.tier)
-          .maybeSingle(),
+          .eq("request_id", data.requestId),
       ]);
     if (reqLoadError) throw reqLoadError;
     if (loadError) throw loadError;
     if (!reqRow) throw new Error("Request not found or not visible to you.");
-    if (reqRow.user_id === userId) {
-      throw new Error("Forbidden: you cannot approve or reject your own request.");
-    }
-    if (!existing) throw new Error("This request does not need a decision from your tier.");
-    if (existing.decision !== "pending")
-      throw new Error("That decision has already been recorded and cannot be changed.");
 
-    if (data.tier === "lead" && existing.approver_id && existing.approver_id !== userId) {
-      const canEscalate = await evalCanReviewOrEscalateSafe(supabase, reqRow.user_id, userId);
-      if (!canEscalate) {
-        throw new Error("This request is waiting on a different reporting lead.");
-      }
+    const stageRows = existingAll ?? [];
+    const existing = stageRows.find((a) => a.tier === data.tier);
+    const canEscalateSupervisor =
+      data.tier === "lead" && existing && existing.approver_id !== userId
+        ? await evalCanReviewOrEscalateSafe(supabase, reqRow.user_id, userId)
+        : false;
+
+    const stageAuth = evaluateStageAuthorization({
+      actorUserId: userId,
+      actorRoles: actor.roles,
+      actorPermissions: actor.permissions,
+      requestUserId: reqRow.user_id,
+      requestStatus: reqRow.status,
+      approvals: stageRows.map((a) => ({
+        tier: a.tier as "lead" | "hr",
+        approverId: a.approver_id,
+        decision: a.decision as ApprovalDecisionValue,
+        decidedBy: a.decided_by,
+      })),
+      tier: data.tier,
+      canEscalateSupervisor,
+    });
+
+    if (!stageAuth.canAct || !existing) {
+      throw new Error(stageAuth.reason ?? "You are not authorized to act on this stage.");
     }
 
     const now = new Date().toISOString();
-    const { error: updateError } = await supabase
+    const { data: updatedRows, error: updateError } = await supabase
       .from("request_approvals")
       .update({
         decision: data.decision,
@@ -402,8 +529,22 @@ export const decideRequest = createServerFn({ method: "POST" })
         note: data.note?.trim() || null,
         approver_id: existing.approver_id ?? userId,
       })
-      .eq("id", existing.id);
+      .eq("id", existing.id)
+      .eq("decision", "pending")
+      .select("id");
     if (updateError) throw updateError;
+    if (!updatedRows || updatedRows.length === 0) {
+      if (
+        data.tier === "lead" &&
+        stageAuth.isAssignedDirect &&
+        !actor.permissions.includes("requests:approve:lead")
+      ) {
+        throw new Error(
+          "Stage 1 reporting-person update was blocked by database RLS because migration 20261128140000_allow_assigned_hr_reporting_approver_rls.sql is pending deployment.",
+        );
+      }
+      throw new Error("That decision has already been recorded and cannot be changed.");
+    }
 
     const { data: all, error: allError } = await supabase
       .from("request_approvals")
@@ -427,12 +568,13 @@ export const decideRequest = createServerFn({ method: "POST" })
       await applyApprovedRequest(request);
     }
 
+    const stageLabel = data.tier === "lead" ? "Reporting Person" : "HR";
     await supabase.from("review_events").insert({
       entity_type: "request",
       entity_id: data.requestId,
       subject_user_id: request.user_id,
       action: data.decision === "approved" ? "approved" : "revision_requested",
-      note: data.note?.trim() || `${data.tier.toUpperCase()} ${data.decision}`,
+      note: data.note?.trim() || `${stageLabel} ${data.decision}`,
       reviewer_id: userId,
     });
 
@@ -442,29 +584,97 @@ export const decideRequest = createServerFn({ method: "POST" })
       .eq("id", userId)
       .maybeSingle();
 
+    const dualStageSameUser = isDualStageApproverForRequest({
+      actorUserId: userId,
+      actorRoles: actor.roles,
+      actorPermissions: actor.permissions,
+      requestUserId: reqRow.user_id,
+      approvals: stageRows.map((a) => ({
+        tier: a.tier as "lead" | "hr",
+        approverId: a.approver_id,
+        decision: a.decision as ApprovalDecisionValue,
+      })),
+    });
+
     const notified = await notify(supabase, {
       userId: request.user_id,
       actorId: userId,
       type: `request.${data.tier}.${data.decision}`,
       title:
         overall === "pending"
-          ? `${me?.full_name ?? "An approver"} ${data.decision} your request (${data.tier.toUpperCase()} step)`
-          : `Your ${request.request_type.replace("_", " ")} request was ${overall}`,
+          ? `${me?.full_name ?? "An approver"} ${data.decision} your request (${stageLabel} stage)`
+          : `Your ${request.request_type.replace(/_/g, " ")} request was ${overall}`,
       body: data.note?.trim() || null,
       entityType: "request",
       entityId: request.id,
       section: "mine",
       actionLabel: "View Request",
       actionUrl: `/requests?section=mine&requestId=${request.id}`,
-      metadata: { requestType: request.request_type, status: overall },
+      metadata: {
+        requestType: request.request_type,
+        status: overall,
+        stage: data.tier === "lead" ? "reporting_person" : "hr_final",
+      },
     });
+
+    // Notify Stage 2 HR approvers once Stage 1 Reporting Person approves.
+    const hrStageStillPending = (all ?? []).some(
+      (a) => a.tier === "hr" && a.decision === "pending",
+    );
+    if (data.tier === "lead" && data.decision === "approved" && hrStageStillPending) {
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const [{ data: hrRows }, { data: requesterProfile }] = await Promise.all([
+        supabaseAdmin
+          .from("user_roles")
+          .select("user_id")
+          .in("role", ["hr", "admin", "super_admin"]),
+        supabaseAdmin.from("profiles").select("full_name").eq("id", request.user_id).maybeSingle(),
+      ]);
+      const hrRecipients = new Set((hrRows ?? []).map((r) => r.user_id));
+      hrRecipients.delete(request.user_id);
+
+      const empName = requesterProfile?.full_name ?? "An employee";
+      const reqTypeLabel = request.request_type.replace(/_/g, " ");
+      for (const hrRecipient of hrRecipients) {
+        await notify(supabase, {
+          userId: hrRecipient,
+          actorId: userId,
+          type: "request.hr_stage_ready",
+          title:
+            hrRecipient === userId
+              ? `Reporting approval recorded — ${empName}'s ${reqTypeLabel} awaits your Final HR Approval`
+              : `${empName}'s ${reqTypeLabel} approved by Reporting Person — ready for Final HR Approval`,
+          body: `${request.start_date} → ${request.end_date}`,
+          entityType: "request",
+          entityId: request.id,
+          section: "approvals",
+          actionLabel: "Approve as HR",
+          actionUrl: `/requests?section=approvals&requestId=${request.id}&queue=hr_final`,
+          metadata: {
+            requestType: request.request_type,
+            employeeId: request.user_id,
+            stage: "hr_final",
+          },
+        });
+      }
+    }
 
     await writeAudit(supabase, {
       actorId: userId,
       action: `request.${data.tier}.${data.decision}`,
       entityType: "request",
       entityId: request.id,
-      detail: { overall, note: data.note ?? null, notified },
+      detail: {
+        stage: data.tier === "lead" ? "reporting_person" : "hr_final",
+        assigned_approver_id: existing.approver_id,
+        acting_approver_id: userId,
+        decision: data.decision,
+        decided_at: now,
+        dual_stage_same_user: dualStageSameUser,
+        overall,
+        note: data.note ?? null,
+        notified,
+      },
     });
 
     return { request, approvals: all ?? [], overall, notified };

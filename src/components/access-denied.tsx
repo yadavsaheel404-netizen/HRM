@@ -2,7 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { Lock, LogIn, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Logo } from "@/components/brand/logo";
-import { describeUnknownError } from "@/lib/describe-error";
+import { describeUnknownError, describeUserFacingError } from "@/lib/describe-error";
 
 
 /**
@@ -88,16 +88,17 @@ const PERMISSION_PHRASES: Record<string, string> = {
   "audit:read:all": "viewing the audit trail",
 };
 
-/** Turns a thrown error into the right screen. */
+/** Turns a thrown error into the right screen without exposing raw SQL definitions. */
 export function errorToAccessScreen(error: unknown) {
-  const message = describeUnknownError(error);
+  const rawMessage = describeUnknownError(error);
+  const { userMessage, diagnosticCode } = describeUserFacingError(error);
 
-  if (/no authorization header|jwt|not authenticated|invalid token/i.test(message)) {
+  if (/no authorization header|jwt|not authenticated|invalid token/i.test(rawMessage)) {
     return <AccessDenied kind="signed-out" />;
   }
 
-  const forbidden = message.match(/missing permission "([^"]+)"/i);
-  if (forbidden || /forbidden|permission denied|not visible to you/i.test(message)) {
+  const forbidden = rawMessage.match(/missing permission "([^"]+)"/i);
+  if (forbidden || /forbidden|not visible to you/i.test(rawMessage)) {
     const key = forbidden?.[1];
     const phrase = key ? PERMISSION_PHRASES[key] : undefined;
     return (
@@ -108,5 +109,7 @@ export function errorToAccessScreen(error: unknown) {
     );
   }
 
-  return <AccessDenied kind="error" detail={message} />;
+  console.error("[access-screen-error]", rawMessage);
+  const formattedDetail = diagnosticCode ? `${userMessage} (Ref: ${diagnosticCode})` : userMessage;
+  return <AccessDenied kind="error" detail={formattedDetail} />;
 }

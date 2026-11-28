@@ -98,3 +98,212 @@ export function needsReportingLead(input: {
   if (input.employmentStatus && input.employmentStatus !== "active") return false;
   return !input.reportingLeadId;
 }
+
+export type ApprovalDecisionValue = "pending" | "approved" | "rejected";
+
+export type RequestApprovalSummary = {
+  tier: RequestTier;
+  approverId: string | null;
+  decision: ApprovalDecisionValue;
+  decidedBy?: string | null | undefined;
+};
+
+export type StageAuthEvaluation = {
+  canAct: boolean;
+  isAssignedDirect: boolean;
+  isEscalation: boolean;
+  reason: string | null;
+};
+
+export type RequestQueueTab = "reporting_mine" | "hr_final" | "all" | "completed";
+
+/** True for legacy requests where HR approved Stage 2 before Stage 1 was completed. */
+export function isLegacyOutOfOrderApproval(
+  approvals: readonly RequestApprovalSummary[],
+): boolean {
+  const stage1 = approvals.find((a) => a.tier === "lead");
+  const stage2 = approvals.find((a) => a.tier === "hr");
+  return stage1?.decision === "pending" && stage2?.decision === "approved";
+}
+
+/**
+ * Evaluates whether `actorUserId` is authorized to act on a specific request stage
+ * (`lead` = Stage 1 Reporting Person Approval, `hr` = Stage 2 Final HR Approval).
+ *
+ * Enforces:
+ * - No self-approval (`actorUserId === requestUserId` denied)
+ * - Founder strictly read-only
+ * - Stage 1 depends on explicit `approverId === actorUserId` assignment (including HR
+ *   acting as reporting person) OR authorized `requests:approve:lead` escalation — NEVER
+ *   unrestricted HR bypass for unassigned requests
+ * - Stage 2 requires `requests:approve:hr` AND enforces sequential completion of Stage 1
+ *   when Stage 1 is present
+ */
+export function evaluateStageAuthorization(args: {
+  actorUserId: string;
+  actorRoles: readonly string[];
+  actorPermissions: readonly string[];
+  requestUserId: string;
+  requestStatus: string;
+  approvals: readonly RequestApprovalSummary[];
+  tier: RequestTier;
+  canEscalateSupervisor: boolean;
+}): StageAuthEvaluation {
+  const {
+    actorUserId,
+    actorRoles,
+    actorPermissions,
+    requestUserId,
+    requestStatus,
+    approvals,
+    tier,
+    canEscalateSupervisor,
+  } = args;
+
+  if (requestStatus !== "pending") {
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason: "This request is already finalized.",
+    };
+  }
+
+  if (!actorUserId || actorUserId === requestUserId) {
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason: "You cannot approve or reject your own request.",
+    };
+  }
+
+  if (actorRoles.includes("founder")) {
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason: "Founder accounts have read-only oversight.",
+    };
+  }
+
+  const stage = approvals.find((a) => a.tier === tier);
+  if (!stage) {
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason: "This request does not require a decision at this stage.",
+    };
+  }
+
+  if (stage.decision !== "pending") {
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason: "This stage decision has already been recorded.",
+    };
+  }
+
+  if (tier === "lead") {
+    if (stage.approverId !== null && stage.approverId === actorUserId) {
+      return {
+        canAct: true,
+        isAssignedDirect: true,
+        isEscalation: false,
+        reason: null,
+      };
+    }
+
+    if (actorPermissions.includes("requests:approve:lead") && canEscalateSupervisor) {
+      return {
+        canAct: true,
+        isAssignedDirect: false,
+        isEscalation: true,
+        reason: null,
+      };
+    }
+
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason:
+        "Only the assigned reporting person (or authorized supervisor escalation) may act on Stage 1.",
+    };
+  }
+
+  // Stage 2: Final HR Approval
+  if (!actorPermissions.includes("requests:approve:hr")) {
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason: "HR approval permission is required for Stage 2.",
+    };
+  }
+
+  const stage1 = approvals.find((a) => a.tier === "lead");
+  if (stage1 && stage1.decision === "pending") {
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason: "Awaiting reporting approval.",
+    };
+  }
+  if (stage1 && stage1.decision === "rejected") {
+    return {
+      canAct: false,
+      isAssignedDirect: false,
+      isEscalation: false,
+      reason: "Rejected at reporting approval stage.",
+    };
+  }
+
+  return {
+    canAct: true,
+    isAssignedDirect: true,
+    isEscalation: false,
+    reason: null,
+  };
+}
+
+/** True when the viewer is both the assigned Stage 1 Reporting Approver and an authorized Stage 2 HR Approver. */
+export function isDualStageApproverForRequest(args: {
+  actorUserId: string;
+  actorRoles: readonly string[];
+  actorPermissions: readonly string[];
+  requestUserId: string;
+  approvals: readonly RequestApprovalSummary[];
+}): boolean {
+  const { actorUserId, actorRoles, actorPermissions, requestUserId, approvals } = args;
+  if (!actorUserId || actorUserId === requestUserId || actorRoles.includes("founder")) {
+    return false;
+  }
+  if (!actorPermissions.includes("requests:approve:hr")) return false;
+  const stage1 = approvals.find((a) => a.tier === "lead");
+  const stage2 = approvals.find((a) => a.tier === "hr");
+  return Boolean(stage1 && stage1.approverId === actorUserId && stage2);
+}
+
+/** Classifies a request cleanly for the HR Approvals queue tabs. */
+export function matchesRequestQueueTab(args: {
+  tab: RequestQueueTab;
+  requestStatus: string;
+  reportingAuth: StageAuthEvaluation;
+  hrAuth: StageAuthEvaluation;
+}): boolean {
+  const { tab, requestStatus, reportingAuth, hrAuth } = args;
+  if (tab === "reporting_mine") {
+    return requestStatus === "pending" && reportingAuth.canAct;
+  }
+  if (tab === "hr_final") {
+    return requestStatus === "pending" && hrAuth.canAct;
+  }
+  if (tab === "completed") {
+    return requestStatus !== "pending";
+  }
+  return true;
+}

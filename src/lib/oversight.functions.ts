@@ -4,6 +4,7 @@ import { loadActor, requirePermission } from "./actor.server";
 import { writeAudit } from "./audit.server";
 import { notify } from "./daily-queries.server";
 import { isReviewAction, type ReviewActionValue } from "./enums";
+import { canManageCompanyCalendar } from "./permissions";
 import { loadOversightRows, summariseRows, type OversightFilter } from "./oversight.server";
 import { loadProfileNames, nameOf } from "./profile-names.server";
 import { evalCanReviewOrEscalateSafe, resolveSupervisorScope } from "./schema-compat.server";
@@ -299,23 +300,32 @@ export const listCalendarDays = createServerFn({ method: "GET" })
 
 export const upsertCalendarDay = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .validator((input: { calendarDate: string; kind: "holiday" | "weekly_off"; label?: string | null }) => {
-    if (!input?.calendarDate || !/^\d{4}-\d{2}-\d{2}$/.test(input.calendarDate)) {
-      throw new Error("A valid date (YYYY-MM-DD) is required.");
-    }
-    if (input.kind !== "holiday" && input.kind !== "weekly_off") {
-      throw new Error("Calendar day kind must be holiday or weekly_off.");
-    }
-    return input;
-  })
+  .validator(
+    (input: {
+      calendarDate: string;
+      kind: "working_day" | "holiday" | "weekly_off";
+      label?: string | null;
+    }) => {
+      if (!input?.calendarDate || !/^\d{4}-\d{2}-\d{2}$/.test(input.calendarDate)) {
+        throw new Error("A valid date (YYYY-MM-DD) is required.");
+      }
+      if (
+        input.kind !== "working_day" &&
+        input.kind !== "holiday" &&
+        input.kind !== "weekly_off"
+      ) {
+        throw new Error("Calendar day kind must be working_day, holiday, or weekly_off.");
+      }
+      return input;
+    },
+  )
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    const [{ data: canOrg }, { data: canImport }] = await Promise.all([
-      supabase.rpc("has_permission", { _user_id: userId, _permission: "org:manage:all" }),
-      supabase.rpc("has_permission", { _user_id: userId, _permission: "import:manage:all" }),
-    ]);
-    if (canOrg !== true && canImport !== true) {
-      await requirePermission(supabase, userId, "org:manage:all");
+    const actor = await loadActor(supabase, userId);
+    if (!canManageCompanyCalendar(actor.roles, actor.permissions)) {
+      throw new Error(
+        "Forbidden: only authorized HR, Admin, or Super Admin users may edit the company calendar.",
+      );
     }
 
     const { data: existing } = await supabase
@@ -328,7 +338,13 @@ export const upsertCalendarDay = createServerFn({ method: "POST" })
     const payload = {
       calendar_date: data.calendarDate,
       kind: data.kind,
-      label: data.label?.trim() || (data.kind === "holiday" ? "Holiday" : "Weekly Off"),
+      label:
+        data.label?.trim() ||
+        (data.kind === "holiday"
+          ? "Holiday"
+          : data.kind === "working_day"
+            ? "Special Working Day"
+            : "Weekly Off"),
       project_id: null,
       source: "manual",
     };
@@ -362,12 +378,11 @@ export const deleteCalendarDay = createServerFn({ method: "POST" })
   })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    const [{ data: canOrg }, { data: canImport }] = await Promise.all([
-      supabase.rpc("has_permission", { _user_id: userId, _permission: "org:manage:all" }),
-      supabase.rpc("has_permission", { _user_id: userId, _permission: "import:manage:all" }),
-    ]);
-    if (canOrg !== true && canImport !== true) {
-      await requirePermission(supabase, userId, "org:manage:all");
+    const actor = await loadActor(supabase, userId);
+    if (!canManageCompanyCalendar(actor.roles, actor.permissions)) {
+      throw new Error(
+        "Forbidden: only authorized HR, Admin, or Super Admin users may edit the company calendar.",
+      );
     }
 
     const { error } = await supabase.from("org_calendar_days").delete().eq("id", data.id);

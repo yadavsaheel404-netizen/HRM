@@ -1,23 +1,23 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
-import { useState } from "react";
-import { Building2, CalendarDays, Download, ShieldCheck, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Building2, CalendarDays, Download, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { HubSubNav, ORG_HUB_TABS } from "@/components/hub-subnav";
 import { errorToAccessScreen } from "@/components/access-denied";
+import { AttendanceCyclePanel } from "@/components/org/attendance-cycle-panel";
+import { CompanyCalendarWorkspace } from "@/components/org/company-calendar-workspace";
 import { actorQueryOptions, useActor } from "@/hooks/use-actor";
 import { OVERSIGHT_CSV_COLUMNS, OversightTable } from "@/components/oversight-table";
 import {
-  deleteCalendarDay,
   getOversight,
   listAnnouncements,
   listAuditLog,
-  listCalendarDays,
   listTeamEods,
   publishAnnouncement,
-  upsertCalendarDay,
 } from "@/lib/oversight.functions";
+import { getAttendanceCycleForDate } from "@/lib/calendar/company-calendar";
 import { getPermissionMatrix, setRolePermission } from "@/lib/rbac.functions";
 import { downloadCsv, toCsv } from "@/lib/csv";
 import { ATTENDANCE_STATUS_LABELS } from "@/lib/daily.server";
@@ -28,7 +28,14 @@ import {
   upsertDepartment,
 } from "@/lib/workforce.functions";
 import { daysAgoIso, todayIso } from "@/lib/timezone";
-import { APP_ROLES, ROLE_LABELS, type AppRole } from "@/lib/permissions";
+import {
+  APP_ROLES,
+  ROLE_LABELS,
+  canExportReports,
+  canManageCompanyCalendar,
+  canViewAttendanceCycles,
+  type AppRole,
+} from "@/lib/permissions";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -48,6 +55,21 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 
 export const Route = createFileRoute("/_authenticated/org")({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { tab?: string; date?: string; cycle?: string } => {
+    const out: { tab?: string; date?: string; cycle?: string } = {};
+    if (typeof search["tab"] === "string" && search["tab"].trim()) {
+      out.tab = search["tab"].trim();
+    }
+    if (typeof search["date"] === "string" && /^\d{4}-\d{2}-\d{2}$/.test(search["date"])) {
+      out.date = search["date"];
+    }
+    if (typeof search["cycle"] === "string" && /^\d{4}-\d{2}$/.test(search["cycle"])) {
+      out.cycle = search["cycle"];
+    }
+    return out;
+  },
   head: () => ({
     meta: [
       { title: "Organisation console | The AI School HRM" },
@@ -72,7 +94,28 @@ export const Route = createFileRoute("/_authenticated/org")({
 
 function OrgPage() {
   const actor = useActor();
+  const routeSearch = Route.useSearch();
   const queryClient = useQueryClient();
+  const [activeTab, setActiveTab] = useState<string>(routeSearch.tab ?? "overview");
+  const [structureSubtab, setStructureSubtab] = useState<"calendar" | "departments">("calendar");
+  const [selectedCycleKey, setSelectedCycleKey] = useState<string>(() => {
+    if (routeSearch.cycle) return routeSearch.cycle;
+    if (routeSearch.date) return getAttendanceCycleForDate(routeSearch.date).key;
+    return getAttendanceCycleForDate(todayIso()).key;
+  });
+
+  useEffect(() => {
+    if (routeSearch.tab) {
+      setActiveTab(routeSearch.tab);
+      if (routeSearch.tab === "structure") setStructureSubtab("calendar");
+    }
+    if (routeSearch.cycle) {
+      setSelectedCycleKey(routeSearch.cycle);
+    } else if (routeSearch.date) {
+      setSelectedCycleKey(getAttendanceCycleForDate(routeSearch.date).key);
+    }
+  }, [routeSearch.tab, routeSearch.date, routeSearch.cycle]);
+
   const [range, setRange] = useState(() => ({
     from: daysAgoIso(13),
     to: todayIso(),
@@ -98,6 +141,9 @@ function OrgPage() {
 
   const canAudit = actor.can("audit:read:all");
   const canManageOrg = actor.can("org:manage:all");
+  const canManageCalendar = canManageCompanyCalendar(actor.roles, actor.permissions);
+  const canViewCycles = canViewAttendanceCycles(actor.roles, actor.permissions);
+  const canExport = canExportReports(actor.roles, actor.permissions);
   const canAssignDeptManagers = canManageOrg || actor.can("workforce:update:all");
   const canManageRbac = actor.can("rbac:manage:all");
   const isSuperAdmin = actor.roles.includes("super_admin");
@@ -113,11 +159,6 @@ function OrgPage() {
     queryFn: () => getOrgReference(),
   });
 
-  const { data: calendarDays = [] } = useQuery({
-    queryKey: ["calendar-days"],
-    queryFn: () => listCalendarDays(),
-  });
-
   const { data: rbacMatrix } = useQuery({
     queryKey: ["rbac-matrix"],
     queryFn: () => getPermissionMatrix(),
@@ -127,19 +168,9 @@ function OrgPage() {
   const canAnnounce = actor.can("announcements:manage:all");
   const [draft, setDraft] = useState({ title: "", body: "" });
   const [deptDraft, setDeptDraft] = useState({ name: "", code: "", leadUserId: "" });
-  const [calDraft, setCalDraft] = useState({
-    workDate: "",
-    kind: "holiday" as "holiday" | "weekly_off",
-    label: "",
-  });
   const [rbacQuery, setRbacQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmPublish, setConfirmPublish] = useState(false);
-  const [confirmDeleteCal, setConfirmDeleteCal] = useState<{
-    id: string;
-    date: string;
-    label: string;
-  } | null>(null);
   const [confirmPermToggle, setConfirmPermToggle] = useState<{
     role: AppRole;
     permissionKey: string;
@@ -193,41 +224,6 @@ function OrgPage() {
     }
   }
 
-  async function saveCalendarEntry(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      await upsertCalendarDay({
-        data: {
-          calendarDate: calDraft.workDate,
-          kind: calDraft.kind,
-          label: calDraft.label.trim() || null,
-        },
-      });
-      setCalDraft({ workDate: "", kind: "holiday", label: "" });
-      await queryClient.invalidateQueries({ queryKey: ["calendar-days"] });
-      toast.success("Calendar date saved.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not save calendar date.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function removeCalendarEntry(id: string) {
-    setBusy(true);
-    try {
-      await deleteCalendarDay({ data: { id } });
-      setConfirmDeleteCal(null);
-      await queryClient.invalidateQueries({ queryKey: ["calendar-days"] });
-      toast.success("Calendar date removed.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not remove calendar date.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function togglePermission(role: AppRole, permissionKey: string, enabled: boolean) {
     setBusy(true);
     try {
@@ -275,7 +271,7 @@ function OrgPage() {
       }
     >
       <HubSubNav tabs={ORG_HUB_TABS} />
-      <Tabs defaultValue="overview" className="space-y-6">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-6">
         <TabsList>
           <TabsTrigger value="overview">Overview & Attendance</TabsTrigger>
           <TabsTrigger value="structure">
@@ -434,256 +430,180 @@ function OrgPage() {
         </TabsContent>
 
         <TabsContent value="structure" className="space-y-6">
-          <div className="grid gap-6 lg:grid-cols-2">
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <Building2 className="size-4 text-primary" /> Departments
-                </CardTitle>
-                <CardDescription>
-                  Organisation departments and assigned department managers.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-3 text-sm">
-                {canManageOrg ? (
-                  <form
-                    onSubmit={saveDepartment}
-                    className="grid gap-2.5 rounded-md border p-3 sm:grid-cols-3"
-                  >
-                    <div className="space-y-1">
-                      <Label htmlFor="dept-name" className="text-xs text-muted-foreground">
-                        Department name
-                      </Label>
-                      <Input
-                        id="dept-name"
-                        placeholder="Engineering"
-                        required
-                        value={deptDraft.name}
-                        onChange={(e) => setDeptDraft({ ...deptDraft, name: e.target.value })}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="dept-code" className="text-xs text-muted-foreground">
-                        Code
-                      </Label>
-                      <Input
-                        id="dept-code"
-                        placeholder="ENG"
-                        value={deptDraft.code}
-                        onChange={(e) => setDeptDraft({ ...deptDraft, code: e.target.value })}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="dept-lead" className="text-xs text-muted-foreground">
-                        Initial manager (optional)
-                      </Label>
-                      <div className="flex gap-2">
-                        <select
-                          id="dept-lead"
-                          className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs"
-                          value={deptDraft.leadUserId}
-                          onChange={(e) => setDeptDraft({ ...deptDraft, leadUserId: e.target.value })}
-                        >
-                          <option value="">None</option>
-                          {(orgRef?.people ?? []).map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.full_name}
-                            </option>
-                          ))}
-                        </select>
-                        <Button type="submit" size="sm" disabled={busy || !deptDraft.name.trim()}>
-                          Add
-                        </Button>
-                      </div>
-                    </div>
-                  </form>
-                ) : null}
-                <div className="space-y-1.5">
-                  {(orgRef?.departments ?? []).length === 0 ? (
-                    <p className="text-muted-foreground">No departments configured.</p>
-                  ) : null}
-                  {(orgRef?.departments ?? []).map((d) => {
-                    const assignedIds = (orgRef?.departmentManagers ?? [])
-                      .filter((dm) => dm.department_id === d.id)
-                      .map((dm) => dm.manager_id);
-                    const assignedNames = assignedIds
-                      .map((id) => orgRef?.people.find((p) => p.id === id)?.full_name)
-                      .filter(Boolean);
-                    const managerCandidates = workforce.filter((p) =>
-                      p.roles.includes("manager"),
-                    );
-                    return (
-                      <div
-                        key={d.id}
-                        className="space-y-2 rounded-md border px-3 py-2"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium">{d.name}</span>
-                          {d.code ? <Badge variant="outline">{d.code}</Badge> : null}
-                        </div>
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                          <span>
-                            Managers:{" "}
-                            {assignedNames.length > 0 ? assignedNames.join(", ") : "None assigned"}
-                          </span>
-                          {canAssignDeptManagers && managerCandidates.length > 0 ? (
-                            <select
-                              aria-label={`Assign manager for ${d.name}`}
-                              className="h-8 rounded border border-input bg-background px-2 text-xs text-foreground"
-                              value=""
-                              disabled={busy}
-                              onChange={async (e) => {
-                                const picked = e.target.value;
-                                if (!picked) return;
-                                const nextIds = assignedIds.includes(picked)
-                                  ? assignedIds.filter((id) => id !== picked)
-                                  : [...assignedIds, picked];
-                                setBusy(true);
-                                try {
-                                  await setDepartmentManagers({
-                                    data: { departmentId: d.id, managerIds: nextIds },
-                                  });
-                                  await queryClient.invalidateQueries({ queryKey: ["org-reference"] });
-                                  toast.success("Department managers updated.");
-                                } catch (err) {
-                                  toast.error(
-                                    err instanceof Error ? err.message : "Could not update managers.",
-                                  );
-                                } finally {
-                                  setBusy(false);
-                                }
-                              }}
-                            >
-                              <option value="">+ / − Manager…</option>
-                              {managerCandidates.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {assignedIds.includes(m.id)
-                                    ? `✓ ${m.full_name} (remove)`
-                                    : m.full_name}
-                                </option>
-                              ))}
-                            </select>
-                          ) : null}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </CardContent>
-            </Card>
+          <Tabs
+            value={structureSubtab}
+            onValueChange={(v) => setStructureSubtab(v as "calendar" | "departments")}
+            className="space-y-5"
+          >
+            <TabsList>
+              <TabsTrigger value="calendar" className="gap-1.5">
+                <CalendarDays className="size-3.5" /> Company Calendar & 27–26 Cycles
+              </TabsTrigger>
+              <TabsTrigger value="departments" className="gap-1.5">
+                <Building2 className="size-3.5" /> Departments ({(orgRef?.departments ?? []).length})
+              </TabsTrigger>
+            </TabsList>
 
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <CalendarDays className="size-4 text-primary" /> Company Calendar
-                </CardTitle>
-                <CardDescription>
-                  Declared holidays and weekly offs excluded from automated no-check-in flags.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-3 text-sm">
-                {canManageOrg ? (
-                  <form
-                    onSubmit={saveCalendarEntry}
-                    className="grid gap-2.5 rounded-md border p-3 sm:grid-cols-3"
-                  >
-                    <div className="space-y-1">
-                      <Label htmlFor="cal-date" className="text-xs text-muted-foreground">
-                        Date
-                      </Label>
-                      <Input
-                        id="cal-date"
-                        type="date"
-                        required
-                        value={calDraft.workDate}
-                        onChange={(e) => setCalDraft({ ...calDraft, workDate: e.target.value })}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="cal-kind" className="text-xs text-muted-foreground">
-                        Type
-                      </Label>
-                      <select
-                        id="cal-kind"
-                        className="h-9 w-full rounded-md border border-input bg-background px-2 text-xs"
-                        value={calDraft.kind}
-                        onChange={(e) =>
-                          setCalDraft({
-                            ...calDraft,
-                            kind: e.target.value as "holiday" | "weekly_off",
-                          })
-                        }
-                      >
-                        <option value="holiday">Holiday</option>
-                        <option value="weekly_off">Weekly off</option>
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="cal-label" className="text-xs text-muted-foreground">
-                        Label
-                      </Label>
-                      <div className="flex gap-2">
+            <TabsContent value="calendar" className="space-y-6">
+              <CompanyCalendarWorkspace
+                departments={orgRef?.departments ?? []}
+                initialDate={routeSearch.date}
+                canManage={canManageCalendar}
+                onDateSelectCycleChange={setSelectedCycleKey}
+              />
+
+              {canViewCycles ? (
+                <AttendanceCyclePanel
+                  cycleKey={selectedCycleKey}
+                  onCycleKeyChange={setSelectedCycleKey}
+                  canManage={canManageCalendar}
+                  canExport={canExport}
+                />
+              ) : null}
+            </TabsContent>
+
+            <TabsContent value="departments" className="space-y-4">
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <Building2 className="size-4 text-primary" /> Departments
+                  </CardTitle>
+                  <CardDescription>
+                    Organisation departments and assigned department managers.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3 text-sm">
+                  {canManageOrg ? (
+                    <form
+                      onSubmit={saveDepartment}
+                      className="grid gap-2.5 rounded-md border p-3 sm:grid-cols-3"
+                    >
+                      <div className="space-y-1">
+                        <Label htmlFor="dept-name" className="text-xs text-muted-foreground">
+                          Department name
+                        </Label>
                         <Input
-                          id="cal-label"
-                          placeholder="Diwali"
-                          value={calDraft.label}
-                          onChange={(e) => setCalDraft({ ...calDraft, label: e.target.value })}
+                          id="dept-name"
+                          placeholder="Engineering"
+                          required
+                          value={deptDraft.name}
+                          onChange={(e) => setDeptDraft({ ...deptDraft, name: e.target.value })}
                         />
-                        <Button type="submit" size="sm" disabled={busy || !calDraft.workDate}>
-                          Add
-                        </Button>
                       </div>
-                    </div>
-                  </form>
-                ) : null}
-                <div className="max-h-72 space-y-1.5 overflow-y-auto">
-                  {calendarDays.length === 0 ? (
-                    <p className="text-muted-foreground">No holidays or weekly offs recorded.</p>
-                  ) : null}
-                  {calendarDays.map((day) => {
-                    const displayLabel = day.label || day.kind.replace(/_/g, " ");
-                    return (
-                      <div
-                        key={day.id}
-                        className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5"
-                      >
-                        <div>
-                          <span className="font-mono text-xs font-medium">{day.calendar_date}</span> ·{" "}
-                          <span className="capitalize">{displayLabel}</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <Badge
-                            variant={day.kind === "holiday" ? "info" : "neutral"}
-                            className="text-[11px] capitalize"
+                      <div className="space-y-1">
+                        <Label htmlFor="dept-code" className="text-xs text-muted-foreground">
+                          Code
+                        </Label>
+                        <Input
+                          id="dept-code"
+                          placeholder="ENG"
+                          value={deptDraft.code}
+                          onChange={(e) => setDeptDraft({ ...deptDraft, code: e.target.value })}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="dept-lead" className="text-xs text-muted-foreground">
+                          Initial manager (optional)
+                        </Label>
+                        <div className="flex gap-2">
+                          <select
+                            id="dept-lead"
+                            className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+                            value={deptDraft.leadUserId}
+                            onChange={(e) =>
+                              setDeptDraft({ ...deptDraft, leadUserId: e.target.value })
+                            }
                           >
-                            {day.kind.replace(/_/g, " ")}
-                          </Badge>
-                          {canManageOrg ? (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="h-7 px-2"
-                              aria-label={`Remove ${day.calendar_date} (${displayLabel})`}
-                              disabled={busy}
-                              onClick={() =>
-                                setConfirmDeleteCal({
-                                  id: day.id,
-                                  date: day.calendar_date,
-                                  label: displayLabel,
-                                })
-                              }
-                            >
-                              <Trash2 className="size-3.5 text-muted-foreground" />
-                            </Button>
-                          ) : null}
+                            <option value="">None</option>
+                            {(orgRef?.people ?? []).map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.full_name}
+                              </option>
+                            ))}
+                          </select>
+                          <Button type="submit" size="sm" disabled={busy || !deptDraft.name.trim()}>
+                            Add
+                          </Button>
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              </CardContent>
-            </Card>
-          </div>
+                    </form>
+                  ) : null}
+                  <div className="grid gap-2 md:grid-cols-2">
+                    {(orgRef?.departments ?? []).length === 0 ? (
+                      <p className="text-muted-foreground">No departments configured.</p>
+                    ) : null}
+                    {(orgRef?.departments ?? []).map((d) => {
+                      const assignedIds = (orgRef?.departmentManagers ?? [])
+                        .filter((dm) => dm.department_id === d.id)
+                        .map((dm) => dm.manager_id);
+                      const assignedNames = assignedIds
+                        .map((id) => orgRef?.people.find((p) => p.id === id)?.full_name)
+                        .filter(Boolean);
+                      const managerCandidates = workforce.filter((p) =>
+                        p.roles.includes("manager"),
+                      );
+                      return (
+                        <div key={d.id} className="space-y-2 rounded-md border px-3 py-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium">{d.name}</span>
+                            {d.code ? <Badge variant="outline">{d.code}</Badge> : null}
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <span>
+                              Managers:{" "}
+                              {assignedNames.length > 0 ? assignedNames.join(", ") : "None assigned"}
+                            </span>
+                            {canAssignDeptManagers && managerCandidates.length > 0 ? (
+                              <select
+                                aria-label={`Assign manager for ${d.name}`}
+                                className="h-8 rounded border border-input bg-background px-2 text-xs text-foreground"
+                                value=""
+                                disabled={busy}
+                                onChange={async (e) => {
+                                  const picked = e.target.value;
+                                  if (!picked) return;
+                                  const nextIds = assignedIds.includes(picked)
+                                    ? assignedIds.filter((id) => id !== picked)
+                                    : [...assignedIds, picked];
+                                  setBusy(true);
+                                  try {
+                                    await setDepartmentManagers({
+                                      data: { departmentId: d.id, managerIds: nextIds },
+                                    });
+                                    await queryClient.invalidateQueries({
+                                      queryKey: ["org-reference"],
+                                    });
+                                    toast.success("Department managers updated.");
+                                  } catch (err) {
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : "Could not update managers.",
+                                    );
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                              >
+                                <option value="">+ / − Manager…</option>
+                                {managerCandidates.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {assignedIds.includes(m.id)
+                                      ? `✓ ${m.full_name} (remove)`
+                                      : m.full_name}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </CardContent>
+              </Card>
+            </TabsContent>
+          </Tabs>
         </TabsContent>
 
         <TabsContent value="announcements" className="space-y-6">
@@ -894,35 +814,6 @@ function OrgPage() {
               }}
             >
               {busy ? "Publishing…" : "Publish"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
-      <AlertDialog
-        open={Boolean(confirmDeleteCal)}
-        onOpenChange={(o) => !o && setConfirmDeleteCal(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove calendar entry?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Remove <span className="font-medium text-foreground">{confirmDeleteCal?.label}</span>{" "}
-              (<span className="font-mono">{confirmDeleteCal?.date}</span>) from the company
-              calendar? Automated attendance rules will treat that date as a normal working day.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              disabled={busy}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={(e) => {
-                e.preventDefault();
-                if (confirmDeleteCal) void removeCalendarEntry(confirmDeleteCal.id);
-              }}
-            >
-              {busy ? "Removing…" : "Remove date"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

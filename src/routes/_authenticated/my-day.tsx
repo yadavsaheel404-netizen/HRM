@@ -1,9 +1,10 @@
 import { createFileRoute, Link, useSearch } from "@tanstack/react-router";
-import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
   AlarmClock,
+  CalendarDays,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -50,6 +51,8 @@ import {
   startBreak,
   submitTaskEntry,
 } from "@/lib/daily.functions";
+import { getMyUpcomingCalendarHighlights } from "@/lib/calendar.functions";
+import { CALENDAR_KIND_LABELS } from "@/lib/calendar/company-calendar";
 import { BreakTracker } from "@/components/breaks/break-tracker";
 import {
   AlertDialog,
@@ -170,6 +173,10 @@ function MyDayPage() {
   const { data: day } = useSuspenseQuery({
     queryKey: ["my-day"],
     queryFn: () => getMyDay({ data: {} }),
+  });
+  const { data: calendarHighlights } = useQuery({
+    queryKey: ["my-day-calendar-highlights"],
+    queryFn: () => getMyUpcomingCalendarHighlights(),
   });
   const [busy, setBusy] = useState<string | null>(null);
   const [workMode, setWorkMode] = useState<WorkModeValue>("wfo");
@@ -339,6 +346,38 @@ function MyDayPage() {
           : null
       }
     >
+
+      {/* Company Calendar & 27-26 Cycle Strip (read-only personal visibility) */}
+      {calendarHighlights ? (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <CalendarDays className="size-3.5 text-primary" aria-hidden="true" />
+            <span className="font-medium text-foreground">
+              Today:{" "}
+              {calendarHighlights.today.isSpecialWorkingDay
+                ? "Special Working Day"
+                : CALENDAR_KIND_LABELS[calendarHighlights.today.effectiveKind]}
+              {calendarHighlights.today.isOverridden && calendarHighlights.today.label
+                ? ` (${calendarHighlights.today.label})`
+                : ""}
+            </span>
+            <span className="text-muted-foreground">·</span>
+            <span className="text-muted-foreground tabular-nums">
+              {calendarHighlights.currentCycle.label} ({calendarHighlights.currentCycle.shortLabel})
+            </span>
+          </div>
+          {calendarHighlights.upcomingHighlights.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-muted-foreground">Upcoming:</span>
+              {calendarHighlights.upcomingHighlights.slice(0, 2).map((h) => (
+                <Badge key={h.date} variant={h.kind === "holiday" ? "destructive" : "success"} className="text-[10px]">
+                  {h.date}: {h.label}
+                </Badge>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* 4-Step Daily Workflow Progress Strip */}
       <div className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label="Daily workflow steps">

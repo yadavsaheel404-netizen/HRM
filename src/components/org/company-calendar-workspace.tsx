@@ -32,6 +32,7 @@ import {
 import { WORK_TYPE_LABELS } from "@/lib/work-type";
 import { todayIso } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
+import { WorkingHoursPanel } from "@/components/org/working-hours-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -295,7 +296,7 @@ export function CompanyCalendarWorkspace({
             </CardTitle>
             <CardDescription className="mt-1 text-xs">
               Default policy: <strong className="font-medium text-foreground">Mon–Fri Working Days</strong>,{" "}
-              <strong className="font-medium text-foreground">Sat–Sun Weekly Offs</strong> (10:00 AM IST), and{" "}
+              <strong className="font-medium text-foreground">Sat–Sun Weekly Offs</strong>, and{" "}
               <strong className="font-medium text-foreground">27th–26th</strong> attendance/payroll cycles.
               Click any date to configure holidays or overrides.
             </CardDescription>
@@ -324,6 +325,8 @@ export function CompanyCalendarWorkspace({
             </span>
           </div>
         ) : null}
+
+        <WorkingHoursPanel />
 
         {/* Toolbar: Month navigation, Today shortcut, Scope Filters */}
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">

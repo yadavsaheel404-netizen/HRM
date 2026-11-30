@@ -73,7 +73,7 @@ function renderArrivalBadge(row: OversightRow) {
               </span>
             </TooltipTrigger>
             <TooltipContent>
-              <p>Official deadline: 10:00 AM IST</p>
+              <p>Official deadline: {row.scheduledCheckInIst}</p>
               <p>Logged in: {formatIstTime(row.checkInAt)}</p>
             </TooltipContent>
           </Tooltip>

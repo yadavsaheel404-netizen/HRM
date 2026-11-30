@@ -157,6 +157,12 @@ function TeamAttendanceMonitoringPage() {
   }, [data.rows]);
 
   // Filtered rows matching search & all filter dropdowns
+  // Effective reporting time(s) in the visible range (varies by day / employee shift).
+  const reportingTimeLabel = useMemo(() => {
+    const labels = [...new Set(data.rows.map((r) => r.scheduledCheckInIst))];
+    return labels.length === 1 ? labels[0]! : labels.length === 0 ? "shift start" : "each employee's shift start";
+  }, [data.rows]);
+
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return data.rows.filter((row) => {
@@ -403,7 +409,7 @@ function TeamAttendanceMonitoringPage() {
               {summary.onTimeArrivals}
             </p>
             <span className="text-[10px] text-emerald-600/80 dark:text-emerald-400/80 mt-0.5">
-              ≤ 10:00 AM IST
+              ≤ {reportingTimeLabel}
             </span>
           </div>
 
@@ -417,7 +423,7 @@ function TeamAttendanceMonitoringPage() {
               {summary.lateArrivals}
             </p>
             <span className="text-[10px] text-amber-600/80 dark:text-amber-400/80 mt-0.5">
-              &gt; 10:00 AM IST
+              &gt; {reportingTimeLabel}
             </span>
           </div>
 

@@ -230,7 +230,7 @@ export function EmployeeAttendanceDrawer({
                     Chronological Verified Workday Events
                   </h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    Official company timeline anchored to 10:00 AM IST check-in and scheduled breaks.
+                    Official company timeline anchored to the {row.scheduledCheckInIst} reporting time and scheduled breaks.
                   </p>
                 </div>
 
@@ -325,7 +325,7 @@ export function EmployeeAttendanceDrawer({
                       {formatIstTime(row.checkInAt)}
                     </span>
                     <span className="text-[10px] text-muted-foreground mt-1 block">
-                      Scheduled: 10:00 AM IST
+                      Scheduled: {row.scheduledCheckInIst}
                     </span>
                   </div>
 

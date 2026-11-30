@@ -855,6 +855,8 @@ async function computeCycleDatasetForActor(
 
   const searchLower = args.search?.trim().toLowerCase() || "";
   const now = new Date();
+  const { loadShiftPolicies } = await import("./shift/shift-policy.server");
+  const { policies: shiftPolicies } = await loadShiftPolicies(supabase as unknown as LooseSupabase);
 
   const reports: { summary: EmployeeCycleSummary; days: EmployeeCycleDrilldownDay[] }[] = [];
 
@@ -896,6 +898,7 @@ async function computeCycleDatasetForActor(
       approvedRequests: reqByUser.get(p.id) ?? [],
       eodStatusByDayId,
       workingWeekdays: settings.defaultWorkingWeekdays,
+      shiftPolicies,
       now,
     });
 

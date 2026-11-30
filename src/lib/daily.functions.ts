@@ -100,8 +100,29 @@ export const getMyDay = createServerFn({ method: "POST" })
         .map((a) => a.allocationId),
     };
 
+    // Effective shift for this work date (same resolver HR dashboards/reports use).
+    const { loadShiftPolicies, shiftSummaryFor } = await import("./shift/shift-policy.server");
+    const { evaluateMorningPunctuality } = await import("./attendance/attendance-monitoring");
+    const { policies: shiftPolicies } = await loadShiftPolicies(supabase as never);
+    const shift = shiftSummaryFor(shiftPolicies, workDate, userId);
+    const arrivalEval = evaluateMorningPunctuality(
+      (day as { check_in_at?: string | null } | null)?.check_in_at ?? null,
+      workDate,
+      new Date(),
+      (day as { exception_type?: string | null } | null)?.exception_type ?? "none",
+      shift.shiftStart,
+    );
+    const arrival = {
+      status: arrivalEval.arrivalStatus,
+      minutesLate: arrivalEval.minutesLate,
+      label: arrivalEval.displayLabel,
+      scheduledTimeIst: arrivalEval.scheduledTimeIst,
+    };
+
     if (!day) {
       return {
+        shift,
+        arrival,
         workDate,
         day: null,
         status: "absent",
@@ -170,6 +191,8 @@ export const getMyDay = createServerFn({ method: "POST" })
     });
 
     return {
+      shift,
+      arrival,
       workDate,
       day,
       status,
@@ -412,6 +435,48 @@ export const saveTaskEntry = createServerFn({ method: "POST" })
     // active, full-time/intern, active acknowledged allocation on an active
     // annotation project. RLS + trigger enforce the same rule in the database.
     await assertCanLogAnnotationWork(supabase, userId, allocation.project_id, todayIso());
+
+    // Schedule-aware slot validation (effective shift, not a hardcoded 10:00 start).
+    if (data.slotType === "fixed") {
+      const { loadShiftPolicies, shiftSummaryFor } = await import("./shift/shift-policy.server");
+      const { buildDaySlotsForShift, slotKeyOf } = await import("./slots");
+      const { policies } = await loadShiftPolicies(supabase as never);
+      const shift = shiftSummaryFor(policies, todayIso(), userId);
+      const slots = buildDaySlotsForShift(shift.shiftStart, shift.shiftEnd);
+
+      let existingSameTimes = false;
+      if (data.id) {
+        const { data: prior } = await supabase
+          .from("task_entries")
+          .select("started_at, ended_at")
+          .eq("id", data.id)
+          .maybeSingle();
+        existingSameTimes =
+          !!prior &&
+          new Date(prior.started_at).getTime() === new Date(data.startedAt).getTime() &&
+          new Date(prior.ended_at).getTime() === new Date(data.endedAt).getTime();
+      }
+      // Existing entries keep their original interval even if the schedule later changed.
+      if (!existingSameTimes && slotKeyOf(data.startedAt, data.endedAt, slots) === null) {
+        throw new Error(
+          `Fixed hourly entries must match today's schedule (${shift.rangeLabel}). Pick one of the listed slots.`,
+        );
+      }
+
+      // One entry per interval: a changed schedule can never create a second entry for the same time.
+      let overlapQuery = supabase
+        .from("task_entries")
+        .select("id")
+        .eq("day_id", day.id)
+        .lt("started_at", data.endedAt)
+        .gt("ended_at", data.startedAt)
+        .limit(1);
+      if (data.id) overlapQuery = overlapQuery.neq("id", data.id);
+      const { data: overlapping } = await overlapQuery;
+      if (overlapping && overlapping.length > 0) {
+        throw new Error("An entry already exists for this time. Edit that entry instead of creating a duplicate.");
+      }
+    }
 
     const payload = {
       day_id: day.id,

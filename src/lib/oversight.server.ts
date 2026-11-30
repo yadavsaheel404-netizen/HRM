@@ -14,6 +14,8 @@ import { loadProfileNames, nameOf } from "./profile-names.server";
 import { todayIso } from "./timezone";
 import { excludeProtectedAccounts } from "./work-type";
 import { loadProfileWorkTypes, loadProtectedAccountIds } from "./work-type.server";
+import { loadShiftPolicies } from "./shift/shift-policy.server";
+import { resolveShiftPolicy } from "./shift/shift-policy";
 import {
   evaluateMorningPunctuality,
   evaluateBreakCompliance,
@@ -76,6 +78,10 @@ export type OversightRow = {
   arrivalStatus: ArrivalStatus;
   minutesLate: number;
   scheduledCheckInIst: string;
+  /** Effective shift end for the work date, e.g. "6:00 PM IST". */
+  scheduledShiftEndIst: string;
+  /** Where the effective schedule came from. */
+  shiftSource: "employee" | "organization" | "baseline";
   displayArrivalStatus: string;
   // Breaks
   breaks: BreakSummaryItem[];
@@ -497,6 +503,8 @@ export async function loadOversightRows(
   const nowMs = Date.now();
   const today = todayIso(new Date(nowMs));
   const rows: OversightRow[] = [];
+  // Effective-dated shift policies: one authoritative lookup shared by every consumer.
+  const { policies: shiftPolicies } = await loadShiftPolicies(loose(supabase));
 
   for (const day of days) {
     const dayEntries = entriesByDay.get(day.id) ?? [];
@@ -532,12 +540,14 @@ export async function loadOversightRows(
       workTypes.schemaReady ? workTypes.map.get(day.user_id) === "annotation" : true,
     );
 
-    // 3. Morning punctuality evaluation (10:00 AM IST deadline)
+    // 3. Morning punctuality against the EFFECTIVE reporting time for this work date/employee
+    const shift = resolveShiftPolicy(shiftPolicies, day.work_date, day.user_id);
     const punctuality = evaluateMorningPunctuality(
       day.check_in_at,
       day.work_date,
       new Date(nowMs),
       day.exception_type,
+      shift.shiftStart,
     );
 
     // 4. Break compliance evaluation
@@ -578,6 +588,7 @@ export async function loadOversightRows(
       minutesLate: punctuality.minutesLate,
       arrivalStatus: punctuality.arrivalStatus,
       breaks: allBreakSummaryItems,
+      scheduledStartLabel: shift.startLabel,
     });
 
     // 6. Resolve target parameters
@@ -708,6 +719,8 @@ export async function loadOversightRows(
       arrivalStatus: punctuality.arrivalStatus,
       minutesLate: punctuality.minutesLate,
       scheduledCheckInIst: punctuality.scheduledTimeIst,
+      scheduledShiftEndIst: `${shift.endLabel} IST`,
+      shiftSource: shift.source,
       displayArrivalStatus: punctuality.displayLabel,
       // Breaks
       breaks: allBreakSummaryItems,

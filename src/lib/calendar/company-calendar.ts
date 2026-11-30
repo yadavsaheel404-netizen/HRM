@@ -4,6 +4,7 @@
 // strings evaluated with timezone-invariant UTC calendar math.
 
 import { evaluateBreakCompliance, evaluateMorningPunctuality } from "../attendance/attendance-monitoring";
+import { resolveShiftPolicy, type ShiftPolicy } from "../shift/shift-policy";
 import { ATTENDANCE_STATUS_LABELS, type DayMetrics } from "../daily.server";
 import { computeDayMetricsInMemory, deriveDayStatusInMemory } from "../oversight.server";
 
@@ -66,7 +67,7 @@ export const CALENDAR_KIND_LABELS: Record<CalendarDayKind, string> = {
 };
 
 export const CALENDAR_POLICY_LABELS: Record<CalendarEffectivePolicy, string> = {
-  standard_10_00_ist: "Standard Shift (10:00 AM IST)",
+  standard_10_00_ist: "Standard Shift",
   flexible: "Flexible Schedule",
   half_day_policy: "Half-Day Schedule",
   custom_shift: "Custom Project / Team Shift",
@@ -567,6 +568,8 @@ export function buildEmployeeCycleReport(args: {
   approvedRequests: readonly EmployeeCycleApprovedRequest[];
   eodStatusByDayId?: ReadonlyMap<string, string> | undefined;
   workingWeekdays?: readonly number[] | undefined;
+  /** Effective-dated shift policies; omitted = baseline 10:00–18:00. */
+  shiftPolicies?: readonly ShiftPolicy[] | undefined;
   now?: Date | undefined;
 }): { summary: EmployeeCycleSummary; days: EmployeeCycleDrilldownDay[] } {
   const {
@@ -579,6 +582,7 @@ export function buildEmployeeCycleReport(args: {
     approvedRequests,
     eodStatusByDayId,
     workingWeekdays = DEFAULT_WORKING_WEEKDAYS,
+    shiftPolicies = [],
     now = new Date(),
   } = args;
 
@@ -654,9 +658,12 @@ export function buildEmployeeCycleReport(args: {
     if (att?.exception_type === "holiday") effectiveDayType = "holiday";
     else if (att?.exception_type === "weekly_off") effectiveDayType = "weekly_off";
 
-    const policyLabel =
+    const shift = resolveShiftPolicy(shiftPolicies, d, employee.userId);
+    const baseLabel =
       CALENDAR_POLICY_LABELS[resolved.effectivePolicy as CalendarEffectivePolicy] ??
       CALENDAR_POLICY_LABELS.standard_10_00_ist;
+    const policyLabel =
+      resolved.effectivePolicy === "standard_10_00_ist" ? `${baseLabel} (${shift.rangeLabel})` : baseLabel;
 
     const approvedExceptionParts: string[] = [];
     if (hasLeaveReq || att?.exception_type === "leave") approvedExceptionParts.push("Approved Leave");
@@ -741,7 +748,7 @@ export function buildEmployeeCycleReport(args: {
         if (resolved.isSpecialWorkingDay) specialWorkingDays += 1;
       }
 
-      const punctuality = evaluateMorningPunctuality(att.check_in_at, d, now, "none");
+      const punctuality = evaluateMorningPunctuality(att.check_in_at, d, now, "none", shift.shiftStart);
       if (punctuality.arrivalStatus === "late") lateDays += 1;
 
       const eodStatus = eodStatusByDayId?.get(att.id) ?? "submitted";

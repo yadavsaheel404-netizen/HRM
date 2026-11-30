@@ -1,10 +1,16 @@
 /**
  * The AI School HRM — Attendance & Break Monitoring Engine
- * Domain rules, punctuality classification (10:00 AM IST deadline),
+ * Domain rules, punctuality classification (effective-dated reporting time),
  * break compliance evaluations, and timeline generation.
  */
 
 import { getIstWallClock, LUNCH_WINDOW, SHORT_BREAK_WINDOW } from "../breaks/break-management";
+import {
+  BASELINE_SHIFT_START,
+  computeLateArrival,
+  formatMinutes12,
+  parseTimeToMinutes,
+} from "../shift/shift-policy";
 
 export type ArrivalStatus =
   | "on_time"
@@ -55,20 +61,28 @@ export type AttendanceTimelineEvent = {
 };
 
 /**
- * Evaluates morning check-in punctuality against the official 10:00:00 AM IST deadline.
+ * Evaluates morning check-in punctuality against the EFFECTIVE reporting time for the work
+ * date (pass the resolved shift start, HH:MM IST). Defaults to the baseline 10:00 so callers
+ * that have not resolved a policy keep the historical behaviour.
+ *
+ * Rounding: check-in is evaluated at IST minute resolution (seconds truncated), late
+ * minutes = whole minutes after the shift-start minute, no implicit grace period.
+ * The stored check-in timestamp is never modified.
  */
 export function evaluateMorningPunctuality(
   checkInAt: string | null,
   workDate: string,
   now: Date = new Date(),
   exceptionType: string = "none",
+  shiftStart: string = BASELINE_SHIFT_START,
 ): {
   arrivalStatus: ArrivalStatus;
   minutesLate: number;
   scheduledTimeIst: string;
   displayLabel: string;
 } {
-  const scheduledTimeIst = "10:00 AM IST";
+  const startMinutes = parseTimeToMinutes(shiftStart);
+  const scheduledTimeIst = `${formatMinutes12(startMinutes)} IST`;
 
   if (exceptionType === "leave") {
     return { arrivalStatus: "on_leave", minutesLate: 0, scheduledTimeIst, displayLabel: "Approved Leave" };
@@ -89,8 +103,7 @@ export function evaluateMorningPunctuality(
       return { arrivalStatus: "missing_check_in", minutesLate: 0, scheduledTimeIst, displayLabel: "Missing Check-In" };
     }
     if (isToday) {
-      // 10:00:00 AM IST is 10 * 3600 = 36,000 seconds
-      if (ist.totalSecondsFromMidnight < 36000) {
+      if (ist.totalSecondsFromMidnight < startMinutes * 60) {
         return { arrivalStatus: "not_checked_in", minutesLate: 0, scheduledTimeIst, displayLabel: "Not Checked In" };
       }
       return { arrivalStatus: "missing_check_in", minutesLate: 0, scheduledTimeIst, displayLabel: "Missing Check-In" };
@@ -98,29 +111,15 @@ export function evaluateMorningPunctuality(
     return { arrivalStatus: "not_checked_in", minutesLate: 0, scheduledTimeIst, displayLabel: "Upcoming" };
   }
 
-  // Check-in timestamp evaluation
-  const checkInDate = new Date(checkInAt);
-  const deadlineDate = new Date(`${workDate}T10:00:00+05:30`);
-  const checkInMs = checkInDate.getTime();
-  const deadlineMs = deadlineDate.getTime();
-
-  if (checkInMs <= deadlineMs) {
-    return {
-      arrivalStatus: "on_time",
-      minutesLate: 0,
-      scheduledTimeIst,
-      displayLabel: "On Time",
-    };
+  const late = computeLateArrival(checkInAt, workDate, shiftStart);
+  if (!late.isLate) {
+    return { arrivalStatus: "on_time", minutesLate: 0, scheduledTimeIst, displayLabel: "On Time" };
   }
-
-  const diffMs = checkInMs - deadlineMs;
-  const minutesLate = Math.ceil(diffMs / 60_000);
-
   return {
     arrivalStatus: "late",
-    minutesLate,
+    minutesLate: late.lateMinutes,
     scheduledTimeIst,
-    displayLabel: `Late (${minutesLate}m)`,
+    displayLabel: `Late (${late.lateMinutes}m)`,
   };
 }
 
@@ -283,6 +282,8 @@ export function buildAttendanceTimeline(params: {
   minutesLate: number;
   arrivalStatus: ArrivalStatus;
   breaks: BreakSummaryItem[];
+  /** Effective reporting time label for the work date, e.g. "9:30 AM". */
+  scheduledStartLabel?: string | undefined;
 }): AttendanceTimelineEvent[] {
   const events: AttendanceTimelineEvent[] = [];
 
@@ -303,7 +304,7 @@ export function buildAttendanceTimeline(params: {
       subtitle:
         params.arrivalStatus === "late"
           ? `Late by ${params.minutesLate} mins${params.lateReason ? ` · “${params.lateReason}”` : ""}`
-          : "On Time (Official start 10:00 AM IST)",
+          : `On Time (Official start ${params.scheduledStartLabel ?? "10:00 AM"} IST)`,
       type: "check_in",
       status: params.arrivalStatus === "late" ? "late" : "on_time",
       badgeText: params.arrivalStatus === "late" ? `Late (${params.minutesLate}m)` : "On Time",

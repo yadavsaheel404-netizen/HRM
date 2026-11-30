@@ -17,7 +17,7 @@ import {
   Send,
   Trash2,
 } from "lucide-react";
-import { DAY_SLOTS, slotKeyOf, slotRange, type DaySlot } from "@/lib/slots";
+import { buildDaySlotsForShift, getVisibleDaySlots, slotKeyOf, slotRange, type DaySlot } from "@/lib/slots";
 import { readBrowserPosition, requiresLocation } from "@/lib/geo";
 import { requiresAllocationForCheckIn } from "@/lib/work-type";
 import { AppShell } from "@/components/app-shell";
@@ -249,6 +249,9 @@ function MyDayPage() {
   const metrics = day.metrics;
   const achievement = day.achievement;
   const checkedIn = Boolean(day.day?.check_in_at);
+  // Hourly slots derive from the EFFECTIVE shift for this work date (never a hardcoded start).
+  const daySlots = buildDaySlotsForShift(day.shift.shiftStart, day.shift.shiftEnd);
+  const visibleSlots = getVisibleDaySlots(day.entries, daySlots);
   const checkedOut = Boolean(day.day?.check_out_at);
   const allocations = day.allocations;
   const hourly = day.hourlyLogging;
@@ -515,6 +518,14 @@ function MyDayPage() {
                     <p className="font-semibold text-sm text-foreground">{timeOf(day.day!.check_in_at)}</p>
                   </div>
                   <div>
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Today's Shift</span>
+                    <p className="font-semibold text-sm text-foreground">{day.shift.rangeLabel}</p>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Arrival</span>
+                    <p className={`font-semibold text-sm ${day.arrival.status === "late" ? "text-amber-600 dark:text-amber-400" : "text-foreground"}`}>{day.arrival.status === "late" ? `Late by ${day.arrival.minutesLate} minute${day.arrival.minutesLate === 1 ? "" : "s"}` : day.arrival.label}</p>
+                  </div>
+                  <div>
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Checked Out</span>
                     <p className="font-semibold text-sm text-foreground">{checkedOut ? timeOf(day.day!.check_out_at) : "In progress"}</p>
                   </div>
@@ -587,7 +598,7 @@ function MyDayPage() {
             <CardDescription>
               {!canLogHourly
                 ? "Hourly production logging is limited to Annotation employees with an active, acknowledged annotation project allocation."
-                : "One row per hour of the working day (9:00–6:00). Fill the slots you worked; breaks and blockers are logged separately. Approved slots lock."}
+                : `One row per hour of your shift (${day.shift.rangeLabel}). Fill the slots you worked; scheduled breaks need no output and blockers are logged separately. Approved slots lock.`}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -611,11 +622,13 @@ function MyDayPage() {
                 <span>Status</span>
                 <span />
               </div>
-              {DAY_SLOTS.map((slot) => {
+              {visibleSlots.map((slot) => {
                 const entry = day.entries.find(
-                  (e) => slotKeyOf(e.started_at, e.ended_at) === slot.key,
+                  (e) => slotKeyOf(e.started_at, e.ended_at, visibleSlots) === slot.key,
                 );
                 const locked = entry?.status === "approved";
+                // Whole slot is an automatically scheduled break: no production output required.
+                const breakOnly = slot.isScheduledBreakOnly && !entry;
                 const draft = slotDraft[slot.key] ?? {
                   allocationId: entry?.allocation_id ?? allocations[0]?.id ?? "",
                   assigned: entry?.units_assigned != null ? String(entry.units_assigned) : "",
@@ -641,7 +654,7 @@ function MyDayPage() {
                               {entry.status.replace("_", " ")}
                             </Badge>
                           ) : (
-                            <span className="text-xs text-muted-foreground">Not logged</span>
+                            <span className="text-xs text-muted-foreground">{breakOnly ? "Scheduled break — no output required" : "Not logged"}</span>
                           )}
                         </div>
                         <div className="flex items-center gap-1.5 sm:col-start-5 sm:row-start-1">
@@ -651,7 +664,7 @@ function MyDayPage() {
                                 {entry.status.replace("_", " ")}
                               </Badge>
                             ) : (
-                              <span className="text-xs text-muted-foreground">Not logged</span>
+                              <span className="text-xs text-muted-foreground">{breakOnly ? "Scheduled break — no output required" : "Not logged"}</span>
                             )}
                           </span>
                           <Button
@@ -675,7 +688,7 @@ function MyDayPage() {
                             className="h-8"
                             type="number"
                             min={0}
-                            disabled={locked || !checkedIn}
+                            disabled={locked || breakOnly || !checkedIn}
                             value={draft.assigned}
                             onChange={(e) => setDraft({ assigned: e.target.value })}
                           />
@@ -689,7 +702,7 @@ function MyDayPage() {
                             className="h-8"
                             type="number"
                             min={0}
-                            disabled={locked || !checkedIn}
+                            disabled={locked || breakOnly || !checkedIn}
                             value={draft.completed}
                             onChange={(e) => setDraft({ completed: e.target.value })}
                           />
@@ -749,14 +762,14 @@ function MyDayPage() {
                           <Button
                             size="sm"
                             variant="secondary"
-                            disabled={locked || !checkedIn || busy === `slot-${slot.key}`}
+                            disabled={locked || breakOnly || !checkedIn || busy === `slot-${slot.key}`}
                             onClick={() => saveSlot(slot, draft, entry?.id, false)}
                           >
                             Save draft
                           </Button>
                           <Button
                             size="sm"
-                            disabled={locked || !checkedIn || busy === `slot-${slot.key}`}
+                            disabled={locked || breakOnly || !checkedIn || busy === `slot-${slot.key}`}
                             onClick={() => saveSlot(slot, draft, entry?.id, true)}
                           >
                             <Send className="size-4" /> Submit slot

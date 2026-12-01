@@ -450,7 +450,7 @@ export function buildRoleNavigation(
   if (canProjects) {
     deliveryItems.push({
       to: "/projects",
-      label: "Projects & Capacity",
+      label: "Projects & Staffing",
       iconKey: "projects",
       matchPrefixes: ["/projects"],
     });

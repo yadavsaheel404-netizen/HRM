@@ -211,11 +211,18 @@ export const listAuditLogs = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     await requirePermission(context.supabase, context.userId, "audit:read:all");
-    const { data, error } = await context.supabase
-      .from("audit_logs")
-      .select("id, actor_id, actor_email, action, entity_type, entity_id, detail, created_at")
-      .order("created_at", { ascending: false })
-      .limit(300);
+    const { loadActor } = await import("./actor.server");
+    const { loadProtectedAccountIds, maskProtectedAuditActor } = await import("./work-type.server");
+    const [actor, protectedIds, { data, error }] = await Promise.all([
+      loadActor(context.supabase, context.userId),
+      loadProtectedAccountIds(context.supabase),
+      context.supabase
+        .from("audit_logs")
+        .select("id, actor_id, actor_email, action, entity_type, entity_id, detail, created_at")
+        .order("created_at", { ascending: false })
+        .limit(300),
+    ]);
     if (error) throw error;
-    return data ?? [];
+    const isSuperAdmin = actor.roles.includes("super_admin");
+    return (data ?? []).map((row) => maskProtectedAuditActor(row, protectedIds, isSuperAdmin));
   });

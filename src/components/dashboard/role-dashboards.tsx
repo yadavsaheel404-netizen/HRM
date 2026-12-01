@@ -371,7 +371,6 @@ function SuperAdminDashboard({
       <ProjectPerformanceCard
         projects={data.projects.portfolio}
         unallocatedActiveStaff={data.projects.unallocatedActiveStaff}
-        overAllocatedStaff={data.projects.overAllocatedStaff}
       />
 
       <RecruitmentPipelinePanel
@@ -520,7 +519,6 @@ function FounderDashboard({
         readOnly
         projects={data.projects.portfolio}
         unallocatedActiveStaff={data.projects.unallocatedActiveStaff}
-        overAllocatedStaff={data.projects.overAllocatedStaff}
       />
 
       <RecruitmentPipelinePanel
@@ -744,9 +742,9 @@ function AdminDashboard({
           href="/projects"
         />
         <KpiCard
-          label="Unallocated Staff"
+          label="Unassigned Staff"
           value={data.projects.unallocatedActiveStaff}
-          hint={`${data.projects.overAllocatedStaff} over-allocated (>100%)`}
+          hint={`${data.projects.multiProjectStaff} on multiple active projects`}
           icon={Users}
           tone={data.projects.unallocatedActiveStaff > 0 ? "warning" : "success"}
           href="/workforce"
@@ -766,8 +764,8 @@ function AdminDashboard({
       <QuickActionsBar
         actions={[
           {
-            label: "Projects & Capacity",
-            description: "Manage projects & allocations",
+            label: "Projects & Staffing",
+            description: "Manage projects & team assignments",
             to: "/projects",
             icon: FolderKanban,
             tone: "primary",
@@ -815,7 +813,6 @@ function AdminDashboard({
       <ProjectPerformanceCard
         projects={data.projects.portfolio}
         unallocatedActiveStaff={data.projects.unallocatedActiveStaff}
-        overAllocatedStaff={data.projects.overAllocatedStaff}
       />
 
       <RecruitmentPipelinePanel
@@ -997,7 +994,6 @@ function ManagerDashboard({
         description="Headcount and 14-day output across projects in your Manager scope"
         projects={data.projects.portfolio}
         unallocatedActiveStaff={data.projects.unallocatedActiveStaff}
-        overAllocatedStaff={data.projects.overAllocatedStaff}
       />
 
       <TeamProductivityCard
@@ -1368,8 +1364,8 @@ function EmployeeDashboard({
                       </p>
                     </div>
                     {a.acknowledged ? (
-                      <Badge variant="outline" className="font-mono text-xs">
-                        {a.allocationPct}%
+                      <Badge variant="success" className="text-xs">
+                        Active
                       </Badge>
                     ) : (
                       <Button asChild size="sm" variant="default">

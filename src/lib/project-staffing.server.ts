@@ -17,7 +17,6 @@ type Client = SupabaseClient<Database>;
 export type CandidateEligibilityStatus =
   | "available"
   | "already_allocated"
-  | "capacity_full"
   | "profile_pending"
   | "under_verification"
   | "inactive"
@@ -35,7 +34,8 @@ export type AllocatableCandidate = {
   category: string | null;
   primaryRole: string;
   roles: string[];
-  usedPct: number;
+  /** Number of active projects this employee currently participates in (no % cap). */
+  activeProjectCount: number;
   availableHoursPerDay: number;
   isAllocatedToProject: boolean;
   isAnnotationEligible: boolean;
@@ -52,7 +52,6 @@ export type LoadCandidatesInput = {
   workType?: string;
   role?: string;
   category?: string;
-  capacityFilter?: "all" | "available" | "full";
   assignedFilter?: "all" | "unallocated" | "allocated";
   limit?: number;
   offset?: number;
@@ -88,7 +87,7 @@ export async function fetchProjectAllocationCandidates(
       _work_type: input.workType && input.workType !== "all" ? input.workType : null,
       _role: input.role && input.role !== "all" ? input.role : null,
       _category: input.category && input.category !== "all" ? input.category : null,
-      _capacity_filter: input.capacityFilter || "all",
+      _capacity_filter: "all",
       _assigned_filter: input.assignedFilter || "all",
       _limit: limit,
       _offset: offset,
@@ -98,44 +97,69 @@ export async function fetchProjectAllocationCandidates(
       const rows = rpcRes.data as any[];
       const totalCount = rows.length > 0 ? Number(rows[0].total_count) || rows.length : 0;
 
-      // Also retrieve departments and leads for selector filters
-      const [{ data: depts }, projectTypesRes, { data: leadRows }] = await Promise.all([
-        supabaseAdmin.from("departments").select("id, name").order("name"),
-        loadProjectWorkTypes(supabaseAdmin, [input.projectId]),
-        supabaseAdmin
-          .from("profiles")
-          .select("id, full_name, designation")
-          .eq("employment_status", "active")
-          .order("full_name"),
-      ]);
+      // Also retrieve departments, leads, and live active project membership counts (filtered for Super Admin privacy)
+      const [{ data: depts }, projectTypesRes, { data: leadRows }, protectedIds, { data: activeAllocs }] =
+        await Promise.all([
+          supabaseAdmin.from("departments").select("id, name").order("name"),
+          loadProjectWorkTypes(supabaseAdmin, [input.projectId]),
+          supabaseAdmin
+            .from("profiles")
+            .select("id, full_name, designation")
+            .eq("employment_status", "active")
+            .order("full_name"),
+          loadProtectedAccountIds(supabaseAdmin),
+          supabaseAdmin
+            .from("project_allocations")
+            .select("user_id, project_id, projects!inner(status)")
+            .neq("status", "ended")
+            .eq("projects.status", "active"),
+        ]);
 
-      const candidates: AllocatableCandidate[] = rows.map((r) => ({
-        id: r.id,
-        fullName: r.full_name,
-        workEmail: r.work_email,
-        employeeCode: r.employee_code ?? null,
-        designation: r.designation ?? null,
-        departmentId: r.department_id ?? null,
-        departmentName: r.department_name ?? "Unassigned",
-        workType: r.work_type ?? null,
-        category: r.category ?? null,
-        primaryRole: r.primary_role ?? "employee",
-        roles: Array.isArray(r.roles) ? r.roles : ["employee"],
-        usedPct: Number(r.used_pct ?? 0),
-        availableHoursPerDay: Number(r.available_hours_per_day ?? 8),
-        isAllocatedToProject: Boolean(r.is_allocated_to_project),
-        isAnnotationEligible: Boolean(r.is_annotation_eligible),
-        employmentStatus: r.employment_status ?? "active",
-        accountStatus: r.account_status ?? "active",
-        eligibilityStatus: (r.eligibility_status as CandidateEligibilityStatus) ?? "available",
-        eligibilityReason: r.eligibility_reason ?? null,
-      }));
+      const projectCountByUser = new Map<string, Set<string>>();
+      for (const a of (activeAllocs ?? []) as Array<{ user_id: string; project_id: string }>) {
+        let s = projectCountByUser.get(a.user_id);
+        if (!s) {
+          s = new Set();
+          projectCountByUser.set(a.user_id, s);
+        }
+        s.add(a.project_id);
+      }
 
-      const availableLeads = (leadRows ?? []).map((l) => ({
-        id: l.id,
-        fullName: l.full_name,
-        designation: l.designation ?? null,
-      }));
+      const candidates: AllocatableCandidate[] = rows
+        .filter((r) => !protectedIds.has(String(r.id)))
+        .map((r) => ({
+          id: r.id,
+          fullName: r.full_name,
+          workEmail: r.work_email,
+          employeeCode: r.employee_code ?? null,
+          designation: r.designation ?? null,
+          departmentId: r.department_id ?? null,
+          departmentName: r.department_name ?? "Unassigned",
+          workType: r.work_type ?? null,
+          category: r.category ?? null,
+          primaryRole: r.primary_role ?? "employee",
+          roles: Array.isArray(r.roles) ? r.roles : ["employee"],
+          activeProjectCount: projectCountByUser.get(r.id)?.size ?? 0,
+          availableHoursPerDay: Number(r.available_hours_per_day ?? 8),
+          isAllocatedToProject: Boolean(r.is_allocated_to_project),
+          isAnnotationEligible: Boolean(r.is_annotation_eligible),
+          employmentStatus: r.employment_status ?? "active",
+          accountStatus: r.account_status ?? "active",
+          eligibilityStatus:
+            r.eligibility_status === "capacity_full"
+              ? "available"
+              : ((r.eligibility_status as CandidateEligibilityStatus) ?? "available"),
+          eligibilityReason:
+            r.eligibility_status === "capacity_full" ? null : (r.eligibility_reason ?? null),
+        }));
+
+      const availableLeads = (leadRows ?? [])
+        .filter((l) => !protectedIds.has(l.id))
+        .map((l) => ({
+          id: l.id,
+          fullName: l.full_name,
+          designation: l.designation ?? null,
+        }));
 
       return {
         candidates,
@@ -170,7 +194,7 @@ export async function fetchProjectAllocationCandidates(
     supabaseAdmin.from("user_roles").select("user_id, role"),
     supabaseAdmin
       .from("project_allocations")
-      .select("user_id, allocation_pct, project_id")
+      .select("user_id, project_id, projects!inner(status)")
       .neq("status", "ended"),
     loadProtectedAccountIds(supabaseAdmin),
     loadProfileWorkTypes(supabaseAdmin),
@@ -191,11 +215,17 @@ export async function fetchProjectAllocationCandidates(
     rolesMap.set(r.user_id, arr);
   }
 
-  // Map allocations per user
-  const allocMap = new Map<string, { totalPct: number; inThisProject: boolean }>();
-  for (const a of liveAllocs ?? []) {
-    const curr = allocMap.get(a.user_id) ?? { totalPct: 0, inThisProject: false };
-    curr.totalPct += Number(a.allocation_pct ?? 0);
+  // Map active-project memberships per user (ignoring completed/archived projects & zero percentage caps)
+  const allocMap = new Map<string, { projectIds: Set<string>; inThisProject: boolean }>();
+  for (const a of (liveAllocs ?? []) as Array<{
+    user_id: string;
+    project_id: string;
+    projects?: { status?: string | null } | null;
+  }>) {
+    const curr = allocMap.get(a.user_id) ?? { projectIds: new Set<string>(), inThisProject: false };
+    if (a.projects?.status === "active") {
+      curr.projectIds.add(a.project_id);
+    }
     if (a.project_id === input.projectId) {
       curr.inThisProject = true;
     }
@@ -210,7 +240,7 @@ export async function fetchProjectAllocationCandidates(
     .map((p) => {
       const roles = rolesMap.get(p.id) ?? ["employee"];
       const workType = workTypesRes.map.get(p.id) ?? null;
-      const allocInfo = allocMap.get(p.id) ?? { totalPct: 0, inThisProject: false };
+      const allocInfo = allocMap.get(p.id) ?? { projectIds: new Set<string>(), inThisProject: false };
 
       const isAnnotationEligible = evaluateAnnotationContributor({
         roles,
@@ -220,7 +250,6 @@ export async function fetchProjectAllocationCandidates(
         category: p.category,
       }).eligible;
 
-      // Determine eligibility status & reason
       let eligibilityStatus: CandidateEligibilityStatus = "available";
       let eligibilityReason: string | null = null;
 
@@ -236,12 +265,8 @@ export async function fetchProjectAllocationCandidates(
       } else if (allocInfo.inThisProject) {
         eligibilityStatus = "already_allocated";
         eligibilityReason = "Already allocated to this project";
-      } else if (allocInfo.totalPct >= 100) {
-        eligibilityStatus = "capacity_full";
-        eligibilityReason = `Allocated at ${allocInfo.totalPct}% across other projects`;
       }
 
-      // Determine primary role
       const roleRanks: Record<string, number> = {
         super_admin: 1,
         founder: 2,
@@ -266,7 +291,7 @@ export async function fetchProjectAllocationCandidates(
         category: p.category,
         primaryRole,
         roles,
-        usedPct: allocInfo.totalPct,
+        activeProjectCount: allocInfo.projectIds.size,
         availableHoursPerDay: p.available_hours_per_day ?? 8,
         isAllocatedToProject: allocInfo.inThisProject,
         isAnnotationEligible,
@@ -277,10 +302,9 @@ export async function fetchProjectAllocationCandidates(
       };
     });
 
-  // Apply filters
+  // Apply filters (no percentage capacity filters)
   const searchQ = (input.search ?? "").trim().toLowerCase();
   const filtered = allCandidates.filter((c) => {
-    // Search
     if (searchQ) {
       const matchName = c.fullName.toLowerCase().includes(searchQ);
       const matchCode = (c.employeeCode ?? "").toLowerCase().includes(searchQ);
@@ -288,49 +312,37 @@ export async function fetchProjectAllocationCandidates(
       if (!matchName && !matchCode && !matchEmail) return false;
     }
 
-    // Department
     if (input.departmentId && input.departmentId !== "all") {
       if (c.departmentId !== input.departmentId) return false;
     }
 
-    // Work type
     if (input.workType && input.workType !== "all") {
       if (c.workType !== input.workType) return false;
     }
 
-    // Role
     if (input.role && input.role !== "all") {
       if (!c.roles.includes(input.role)) return false;
     }
 
-    // Category
     if (input.category && input.category !== "all") {
       if (c.category !== input.category) return false;
     }
 
-    // Capacity filter
-    if (input.capacityFilter === "available" && c.usedPct >= 100) return false;
-    if (input.capacityFilter === "full" && c.usedPct < 100) return false;
-
-    // Assigned filter
     if (input.assignedFilter === "unallocated" && c.isAllocatedToProject) return false;
     if (input.assignedFilter === "allocated" && !c.isAllocatedToProject) return false;
 
     return true;
   });
 
-  // Sort: Available first, then capacity_full, then already_allocated, then others; alphabetical by name
   filtered.sort((a, b) => {
     const rank = (status: CandidateEligibilityStatus) => {
       switch (status) {
         case "available":
           return 1;
-        case "capacity_full":
-          return 2;
         case "already_allocated":
-          return 3;
+          return 2;
         default:
-          return 4;
+          return 3;
       }
     };
     const diff = rank(a.eligibilityStatus) - rank(b.eligibilityStatus);

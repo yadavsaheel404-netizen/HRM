@@ -4,6 +4,15 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { hasPermission, requirePermission } from "./actor.server";
 import { writeAudit } from "./audit.server";
 import { loadProfileNames } from "./profile-names.server";
+import { todayIso } from "./timezone";
+import {
+  canDeleteProject,
+  canManageProjectLifecycle,
+  classifyProjectDeleteStrategy,
+  isProjectWorkable,
+  validateProjectTransition,
+  type ProjectDependencySummary,
+} from "./projects/project-lifecycle";
 import {
   evalCanManageProjectSafe,
   isMissingSchemaResourceError,
@@ -113,33 +122,53 @@ export const listProjects = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     const { loadActor } = await import("./actor.server");
     const actor = await loadActor(context.supabase, context.userId);
-    const [projRes, { data: allocations }, scope] = await Promise.all([
+    const [projRes, { data: allocations }, scope, deptMgrRes] = await Promise.all([
       selectProjectsSafe(context.supabase),
       context.supabase
         .from("project_allocations")
-        .select("id, project_id, user_id, status, allocation_pct, acknowledged_at"),
+        .select("id, project_id, user_id, status, acknowledged_at"),
       actor.permissions.includes("projects:read:all")
         ? Promise.resolve(null)
         : resolveSupervisorScope(context.supabase, context.userId, actor.roles),
+      selectDepartmentManagersSafe(context.supabase),
     ]);
 
+    const managedDeptIds = new Set(
+      deptMgrRes.rows
+        .filter((dm) => dm.manager_id === context.userId)
+        .map((dm) => dm.department_id),
+    );
+    const nonDeleted = projRes.rows.filter((p) => !p.deleted_at);
     const visibleProjects = scope
-      ? projRes.rows.filter((p) => scope.scopedProjectIds.has(p.id))
-      : projRes.rows;
+      ? nonDeleted.filter((p) => scope.scopedProjectIds.has(p.id))
+      : nonDeleted;
     const projectTypes = await loadProjectWorkTypes(
       context.supabase,
       visibleProjects.map((p) => p.id),
     );
 
+    const permCtx = {
+      userId: context.userId,
+      roles: actor.roles,
+      permissions: actor.permissions,
+    };
+
     return visibleProjects.map((project) => {
-      const rows = (allocations ?? []).filter(
+      const nonEndedRows = (allocations ?? []).filter(
         (a) => a.project_id === project.id && a.status !== "ended",
       );
+      const isOperational = project.status !== "completed" && project.status !== "archived";
       return {
         ...project,
         work_type: projectTypes.map.get(project.id) ?? null,
-        allocated_count: rows.length,
-        pending_ack_count: rows.filter((r) => r.acknowledged_at === null).length,
+        // Completed & archived projects are excluded from active staffing & acknowledgment queues
+        allocated_count: isOperational ? nonEndedRows.length : 0,
+        pending_ack_count: isOperational
+          ? nonEndedRows.filter((r) => r.acknowledged_at === null).length
+          : 0,
+        historical_allocated_count: nonEndedRows.length,
+        can_manage: canManageProjectLifecycle(permCtx, project, managedDeptIds),
+        can_delete: canDeleteProject(permCtx, project, managedDeptIds),
       };
     });
   });
@@ -155,7 +184,9 @@ export const getProject = createServerFn({ method: "GET" })
     const actor = await loadActor(context.supabase, context.userId);
     const projRes = await selectProjectsSafe(context.supabase, data.id);
     const project = projRes.rows[0] ?? null;
-    if (!project) throw new Error("This project is not visible to you.");
+    if (!project || (project.deleted_at && !actor.roles.includes("super_admin"))) {
+      throw new Error("This project is not visible to you.");
+    }
 
     if (!actor.permissions.includes("projects:read:all")) {
       const scope = await resolveSupervisorScope(context.supabase, context.userId, actor.roles);
@@ -177,7 +208,7 @@ export const getProject = createServerFn({ method: "GET" })
       context.supabase
         .from("project_allocations")
         .select(
-          "id, user_id, reporting_lead_id, role_in_project, start_date, end_date, hours_per_day, allocation_pct, daily_task_target, quality_target_pct, max_rejection_rate_pct, status, acknowledged_at, acknowledgment_note, over_allocation_override, created_at",
+          "id, user_id, reporting_lead_id, role_in_project, start_date, end_date, hours_per_day, daily_task_target, quality_target_pct, max_rejection_rate_pct, status, acknowledged_at, acknowledgment_note, created_at",
         )
         .eq("project_id", data.id)
         .order("created_at"),
@@ -242,9 +273,24 @@ export const getProject = createServerFn({ method: "GET" })
       };
     };
 
+    const deptMgrRes = await selectDepartmentManagersSafe(context.supabase);
+    const managedDeptIds = new Set(
+      deptMgrRes.rows
+        .filter((dm) => dm.manager_id === context.userId)
+        .map((dm) => dm.department_id),
+    );
+    const permCtx = {
+      userId: context.userId,
+      roles: actor.roles,
+      permissions: actor.permissions,
+    };
+
     return {
       project: { ...project, work_type: projectTypes.map.get(project.id) ?? null },
       workTypeSchemaReady: projectTypes.schemaReady,
+      canManageLifecycle: canManageProjectLifecycle(permCtx, project, managedDeptIds),
+      canDelete: canDeleteProject(permCtx, project, managedDeptIds),
+      isWorkable: isProjectWorkable(project),
       projectLead: personOf(project.project_lead_id),
       projectManager: personOf(project.project_manager_id),
       teamLeads: (leads ?? []).map((l) => ({
@@ -469,6 +515,12 @@ export const updateProjectStatus = createServerFn({ method: "POST" })
   })
   .handler(async ({ data, context }) => {
     await requireProjectManage(context.supabase, context.userId, data.id);
+    const projRes = await selectProjectsSafe(context.supabase, data.id);
+    const current = projRes.rows[0];
+    if (!current || current.deleted_at) throw new Error("Project not found.");
+    const check = validateProjectTransition(current.status, data.status);
+    if (!check.allowed) throw new Error(check.reason);
+
     const { error } = await context.supabase
       .from("projects")
       .update({ status: data.status as "draft" | "active" | "on_hold" | "completed" | "archived" })
@@ -479,9 +531,409 @@ export const updateProjectStatus = createServerFn({ method: "POST" })
       action: "project.status_changed",
       entityType: "project",
       entityId: data.id,
-      detail: { status: data.status },
+      detail: { from: current.status, to: data.status },
     });
     return { ok: true };
+  });
+
+/** Computes real project dependency counts & unresolved items for Complete / Safe Delete previews. */
+async function collectProjectDependencies(projectId: string): Promise<ProjectDependencySummary> {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const admin = supabaseAdmin as unknown as import("@supabase/supabase-js").SupabaseClient<any>;
+
+  const [allocRes, taskRes, blockerRes, calRes, impRes] = await Promise.all([
+    admin
+      .from("project_allocations")
+      .select("id, status, acknowledged_at, user_id")
+      .eq("project_id", projectId),
+    admin.from("task_entries").select("id, status, day_id").eq("project_id", projectId),
+    admin.from("blockers").select("id, status").eq("project_id", projectId),
+    admin.from("org_calendar_days").select("id").eq("project_id", projectId),
+    admin.from("import_rows").select("id").eq("project_id", projectId),
+  ]);
+
+  const allocs = (allocRes.data ?? []) as Array<{
+    id: string;
+    status: string;
+    acknowledged_at: string | null;
+    user_id: string;
+  }>;
+  const tasks = (taskRes.data ?? []) as Array<{ id: string; status: string; day_id: string }>;
+  const blockers = (blockerRes.data ?? []) as Array<{ id: string; status: string }>;
+
+  const liveAllocs = allocs.filter((a) => a.status !== "ended");
+  const dayIds = [...new Set(tasks.map((t) => t.day_id).filter(Boolean))];
+  let pendingEodReviews = 0;
+  if (dayIds.length > 0) {
+    const eodRes = await admin
+      .from("eod_reports")
+      .select("id, status")
+      .in("day_id", dayIds.slice(0, 500))
+      .eq("status", "submitted");
+    pendingEodReviews = (eodRes.data ?? []).length;
+  }
+
+  return {
+    totalAllocations: allocs.length,
+    liveAllocations: liveAllocs.length,
+    pendingAcknowledgments: liveAllocs.filter((a) => !a.acknowledged_at).length,
+    taskEntries: tasks.length,
+    unreviewedTaskEntries: tasks.filter(
+      (t) => t.status === "draft" || t.status === "submitted" || t.status === "revision_required",
+    ).length,
+    pendingEodReviews,
+    unresolvedBlockers: blockers.filter((b) => b.status === "open").length,
+    totalBlockers: blockers.length,
+    calendarOverrides: (calRes.data ?? []).length,
+    importRows: (impRes.data ?? []).length,
+  };
+}
+
+export const getProjectClosureReadiness = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { projectId: string }) => {
+    if (!input?.projectId) throw new Error("Project id is required.");
+    return input;
+  })
+  .handler(async ({ data, context }) => {
+    await requireProjectManage(context.supabase, context.userId, data.projectId);
+    const projRes = await selectProjectsSafe(context.supabase, data.projectId);
+    const project = projRes.rows[0];
+    if (!project || project.deleted_at) throw new Error("Project not found.");
+    const deps = await collectProjectDependencies(data.projectId);
+    return {
+      projectId: project.id,
+      projectCode: project.code,
+      projectName: project.name,
+      currentStatus: project.status,
+      dependencies: deps,
+      deleteStrategy: classifyProjectDeleteStrategy(deps),
+    };
+  });
+
+export const completeProject = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator(
+    (input: {
+      projectId: string;
+      effectiveCompletionDate?: string | null;
+      notes?: string | null;
+      acknowledgeUnresolved?: boolean;
+    }) => {
+      if (!input?.projectId) throw new Error("Project id is required.");
+      return {
+        projectId: input.projectId,
+        effectiveCompletionDate: input.effectiveCompletionDate?.trim() || todayIso(),
+        notes: input.notes?.trim() || null,
+        acknowledgeUnresolved: input.acknowledgeUnresolved === true,
+      };
+    },
+  )
+  .handler(async ({ data, context }) => {
+    await requireProjectManage(context.supabase, context.userId, data.projectId);
+    const projRes = await selectProjectsSafe(context.supabase, data.projectId);
+    const project = projRes.rows[0];
+    if (!project || project.deleted_at) throw new Error("Project not found.");
+    if (project.status === "completed") {
+      throw new Error("This project is already marked completed.");
+    }
+
+    const deps = await collectProjectDependencies(data.projectId);
+    const unresolvedTotal =
+      deps.liveAllocations +
+      deps.pendingAcknowledgments +
+      deps.unreviewedTaskEntries +
+      deps.pendingEodReviews +
+      deps.unresolvedBlockers;
+
+    if (unresolvedTotal > 0 && !data.acknowledgeUnresolved) {
+      throw new Error(
+        "Unresolved project items exist. Confirm completion policy acknowledgment before closing.",
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const admin = supabaseAdmin as unknown as import("@supabase/supabase-js").SupabaseClient<any>;
+
+    const fullPatch = {
+      status: "completed",
+      completed_at: nowIso,
+      completed_by: context.userId,
+      effective_completion_date: data.effectiveCompletionDate,
+      completion_notes: data.notes,
+      ...(project.end_date ? {} : { end_date: data.effectiveCompletionDate }),
+    };
+
+    let { error } = await admin.from("projects").update(fullPatch).eq("id", data.projectId);
+    if (error && isMissingSchemaResourceError(error)) {
+      const retry = await context.supabase
+        .from("projects")
+        .update({
+          status: "completed",
+          ...(project.end_date ? {} : { end_date: data.effectiveCompletionDate }),
+        })
+        .eq("id", data.projectId);
+      error = retry.error;
+    }
+    if (error) throw error;
+
+    // Close active/pending allocations non-destructively so historical rows remain viewable
+    // but never remain active in My Day, targets, staffing counts, or acknowledgment queues.
+    const { data: liveAllocs, error: allocErr } = await admin
+      .from("project_allocations")
+      .update({
+        status: "ended",
+        end_date: data.effectiveCompletionDate,
+      })
+      .eq("project_id", data.projectId)
+      .neq("status", "ended")
+      .select("id, user_id");
+    if (allocErr) throw allocErr;
+
+    await writeAudit(context.supabase, {
+      actorId: context.userId,
+      action: "project.completed",
+      entityType: "project",
+      entityId: data.projectId,
+      detail: {
+        previous_status: project.status,
+        effective_completion_date: data.effectiveCompletionDate,
+        completion_notes: data.notes,
+        closed_allocations: (liveAllocs ?? []).length,
+        unresolved_summary: deps,
+      },
+    });
+
+    return { ok: true, closedAllocations: (liveAllocs ?? []).length };
+  });
+
+export const putProjectOnHold = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { projectId: string; reason?: string | null }) => {
+    if (!input?.projectId) throw new Error("Project id is required.");
+    return { projectId: input.projectId, reason: input.reason?.trim() || null };
+  })
+  .handler(async ({ data, context }) => {
+    await requireProjectManage(context.supabase, context.userId, data.projectId);
+    const projRes = await selectProjectsSafe(context.supabase, data.projectId);
+    const project = projRes.rows[0];
+    if (!project || project.deleted_at) throw new Error("Project not found.");
+    const check = validateProjectTransition(project.status, "on_hold", { viaWorkflow: "hold" });
+    if (!check.allowed) throw new Error(check.reason);
+
+    const { error } = await context.supabase
+      .from("projects")
+      .update({ status: "on_hold" })
+      .eq("id", data.projectId);
+    if (error) throw error;
+
+    await writeAudit(context.supabase, {
+      actorId: context.userId,
+      action: "project.on_hold",
+      entityType: "project",
+      entityId: data.projectId,
+      detail: { previous_status: project.status, reason: data.reason },
+    });
+    return { ok: true };
+  });
+
+export const reactivateProject = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { projectId: string }) => {
+    if (!input?.projectId) throw new Error("Project id is required.");
+    return input;
+  })
+  .handler(async ({ data, context }) => {
+    await requireProjectManage(context.supabase, context.userId, data.projectId);
+    const projRes = await selectProjectsSafe(context.supabase, data.projectId);
+    const project = projRes.rows[0];
+    if (!project || project.deleted_at) throw new Error("Project not found.");
+    if (project.status === "completed" || project.status === "archived") {
+      throw new Error(
+        "Completed or archived projects require the dedicated Reopen workflow with an audit reason.",
+      );
+    }
+
+    const { error } = await context.supabase
+      .from("projects")
+      .update({ status: "active" })
+      .eq("id", data.projectId);
+    if (error) throw error;
+
+    await writeAudit(context.supabase, {
+      actorId: context.userId,
+      action: "project.reactivated",
+      entityType: "project",
+      entityId: data.projectId,
+      detail: { previous_status: project.status },
+    });
+    return { ok: true };
+  });
+
+export const reopenCompletedProject = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { projectId: string; reason: string }) => {
+    if (!input?.projectId) throw new Error("Project id is required.");
+    const reason = input?.reason?.trim() ?? "";
+    if (reason.length < 5) {
+      throw new Error("Provide a reason (at least 5 characters) to reopen a closed project.");
+    }
+    return { projectId: input.projectId, reason };
+  })
+  .handler(async ({ data, context }) => {
+    await requireProjectManage(context.supabase, context.userId, data.projectId);
+    const projRes = await selectProjectsSafe(context.supabase, data.projectId);
+    const project = projRes.rows[0];
+    if (!project || project.deleted_at) throw new Error("Project not found.");
+    if (project.status !== "completed" && project.status !== "archived") {
+      throw new Error("Only completed or archived projects can be reopened through this workflow.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const admin = supabaseAdmin as unknown as import("@supabase/supabase-js").SupabaseClient<any>;
+
+    let { error } = await admin
+      .from("projects")
+      .update({
+        status: "active",
+        reopened_at: nowIso,
+        reopened_by: context.userId,
+        reopen_reason: data.reason,
+      })
+      .eq("id", data.projectId);
+    if (error && isMissingSchemaResourceError(error)) {
+      const retry = await context.supabase
+        .from("projects")
+        .update({ status: "active" })
+        .eq("id", data.projectId);
+      error = retry.error;
+    }
+    if (error) throw error;
+
+    await writeAudit(context.supabase, {
+      actorId: context.userId,
+      action: "project.reopened",
+      entityType: "project",
+      entityId: data.projectId,
+      detail: {
+        previous_status: project.status,
+        reopen_reason: data.reason,
+        reopened_at: nowIso,
+      },
+    });
+    return { ok: true };
+  });
+
+export const deleteProject = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { projectId: string; confirmCode: string; reason: string }) => {
+    if (!input?.projectId) throw new Error("Project id is required.");
+    const confirmCode = input?.confirmCode?.trim() ?? "";
+    const reason = input?.reason?.trim() ?? "";
+    if (!confirmCode) throw new Error("Type the project code to confirm deletion.");
+    if (reason.length < 3) throw new Error("Provide a short reason for project removal.");
+    return { projectId: input.projectId, confirmCode, reason };
+  })
+  .handler(async ({ data, context }) => {
+    const { loadActor } = await import("./actor.server");
+    const actor = await loadActor(context.supabase, context.userId);
+    const [projRes, deptMgrRes] = await Promise.all([
+      selectProjectsSafe(context.supabase, data.projectId),
+      selectDepartmentManagersSafe(context.supabase),
+    ]);
+    const project = projRes.rows[0];
+    if (!project || project.deleted_at) throw new Error("Project not found.");
+
+    const managedDeptIds = new Set(
+      deptMgrRes.rows
+        .filter((dm) => dm.manager_id === context.userId)
+        .map((dm) => dm.department_id),
+    );
+    if (
+      !canDeleteProject(
+        { userId: context.userId, roles: actor.roles, permissions: actor.permissions },
+        project,
+        managedDeptIds,
+      )
+    ) {
+      throw new Error("Forbidden: you do not have permission to delete this project.");
+    }
+
+    if (data.confirmCode !== project.code) {
+      throw new Error(`Confirmation failed. Enter exact project code "${project.code}".`);
+    }
+
+    const deps = await collectProjectDependencies(data.projectId);
+    const strategy = classifyProjectDeleteStrategy(deps);
+
+    if (strategy === "hard_delete_eligible") {
+      // Case A: zero dependencies — verify via RLS delete
+      const { error } = await context.supabase.from("projects").delete().eq("id", data.projectId);
+      if (error) throw error;
+
+      await writeAudit(context.supabase, {
+        actorId: context.userId,
+        action: "project.deleted_permanent",
+        entityType: "project",
+        entityId: data.projectId,
+        detail: {
+          code: project.code,
+          name: project.name,
+          reason: data.reason,
+          strategy,
+          dependencies: deps,
+        },
+      });
+      return { ok: true, mode: "hard_delete" as const };
+    }
+
+    // Case B: project has real history/assignments — reversible soft-delete/archive preserving history
+    if (!projRes.hasLifecycleColumns) {
+      throw new Error(
+        "Safe project removal requires applying migration 20261201100000_project_lifecycle_completion_and_safe_delete.sql first.",
+      );
+    }
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const admin = supabaseAdmin as unknown as import("@supabase/supabase-js").SupabaseClient<any>;
+    const nowIso = new Date().toISOString();
+    const today = todayIso();
+
+    const { error: updErr } = await admin
+      .from("projects")
+      .update({
+        status: "archived",
+        deleted_at: nowIso,
+        deleted_by: context.userId,
+        delete_reason: data.reason,
+        delete_mode: "soft_archive",
+      })
+      .eq("id", data.projectId);
+    if (updErr) throw updErr;
+
+    await admin
+      .from("project_allocations")
+      .update({ status: "ended", end_date: today })
+      .eq("project_id", data.projectId)
+      .neq("status", "ended");
+
+    await writeAudit(context.supabase, {
+      actorId: context.userId,
+      action: "project.deleted_soft_archive",
+      entityType: "project",
+      entityId: data.projectId,
+      detail: {
+        code: project.code,
+        name: project.name,
+        previous_status: project.status,
+        reason: data.reason,
+        strategy,
+        dependencies: deps,
+      },
+    });
+    return { ok: true, mode: "soft_archive" as const };
   });
 
 export const updateProject = createServerFn({ method: "POST" })
@@ -523,6 +975,16 @@ export const updateProject = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     await requireProjectManage(supabase, userId, data.id);
+
+    const existingRes = await selectProjectsSafe(supabase, data.id);
+    const existingProject = existingRes.rows[0];
+    if (!existingProject || existingProject.deleted_at) {
+      throw new Error("Project not found.");
+    }
+    if (data.status && data.status !== existingProject.status) {
+      const check = validateProjectTransition(existingProject.status, data.status);
+      if (!check.allowed) throw new Error(check.reason);
+    }
 
     const currentTypes = await loadProjectWorkTypes(supabase, [data.id]);
     const previousType = currentTypes.map.get(data.id) ?? null;

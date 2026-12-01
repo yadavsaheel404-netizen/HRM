@@ -48,11 +48,11 @@ function aggregateAllocationTargets(
   const primary = allocations[0];
   const primaryProject = primary?.projects as
     | {
-        hourly_task_target?: number | null;
-        daily_task_target?: number | null;
-        quality_target_pct?: number | null;
-        max_rejection_rate_pct?: number | null;
-      }
+      hourly_task_target?: number | null;
+      daily_task_target?: number | null;
+      quality_target_pct?: number | null;
+      max_rejection_rate_pct?: number | null;
+    }
     | null;
 
   let dailySum = 0;
@@ -100,10 +100,14 @@ export const getMyDay = createServerFn({ method: "POST" })
         .map((a) => a.allocationId),
     };
 
-    // Effective shift for this work date (same resolver HR dashboards/reports use).
+    // Effective shift + scheduled breaks for this work date (same resolver HR dashboards/reports use).
     const { loadShiftPolicies, shiftSummaryFor } = await import("./shift/shift-policy.server");
     const { evaluateMorningPunctuality } = await import("./attendance/attendance-monitoring");
-    const { policies: shiftPolicies } = await loadShiftPolicies(supabase as never);
+    const { loadResolvedBreaksForEmployee } = await import("./breaks/break-policy.server");
+    const [{ policies: shiftPolicies }, { scheduledBreaks }] = await Promise.all([
+      loadShiftPolicies(supabase as never),
+      loadResolvedBreaksForEmployee(supabase as never, userId, workDate),
+    ]);
     const shift = shiftSummaryFor(shiftPolicies, workDate, userId);
     const arrivalEval = evaluateMorningPunctuality(
       (day as { check_in_at?: string | null } | null)?.check_in_at ?? null,
@@ -122,6 +126,7 @@ export const getMyDay = createServerFn({ method: "POST" })
     if (!day) {
       return {
         shift,
+        scheduledBreaks,
         arrival,
         workDate,
         day: null,
@@ -220,6 +225,7 @@ export const getMyDay = createServerFn({ method: "POST" })
       achievement: hourlyLogging.eodMode === "annotation" ? achievement : null,
       hourlyLogging,
       breakRequests,
+      scheduledBreaks,
     };
   });
 
@@ -269,8 +275,8 @@ export const checkIn = createServerFn({ method: "POST" })
     const requiredMinutes =
       allocations.length > 0
         ? Math.round(
-            allocations.reduce((sum, a) => sum + Number(a.hours_per_day ?? 0), 0) * 60,
-          )
+          allocations.reduce((sum, a) => sum + Number(a.hours_per_day ?? 0), 0) * 60,
+        )
         : 480;
 
     // Location & WFH authorization gates
@@ -331,11 +337,11 @@ export const checkIn = createServerFn({ method: "POST" })
 
     const { data: row, error } = existing
       ? await supabase
-          .from("attendance_days")
-          .update(payload)
-          .eq("id", existing.id)
-          .select("*")
-          .single()
+        .from("attendance_days")
+        .update(payload)
+        .eq("id", existing.id)
+        .select("*")
+        .single()
       : await supabase.from("attendance_days").insert(payload).select("*").single();
     if (error) throw error;
 
@@ -436,13 +442,23 @@ export const saveTaskEntry = createServerFn({ method: "POST" })
     // annotation project. RLS + trigger enforce the same rule in the database.
     await assertCanLogAnnotationWork(supabase, userId, allocation.project_id, todayIso());
 
-    // Schedule-aware slot validation (effective shift, not a hardcoded 10:00 start).
+    // Schedule-aware slot validation (effective shift + effective scheduled breaks).
     if (data.slotType === "fixed") {
       const { loadShiftPolicies, shiftSummaryFor } = await import("./shift/shift-policy.server");
+      const { loadResolvedBreaksForEmployee } = await import("./breaks/break-policy.server");
+      const { toScheduledBreakWindows } = await import("./breaks/break-policy");
       const { buildDaySlotsForShift, slotKeyOf } = await import("./slots");
-      const { policies } = await loadShiftPolicies(supabase as never);
-      const shift = shiftSummaryFor(policies, todayIso(), userId);
-      const slots = buildDaySlotsForShift(shift.shiftStart, shift.shiftEnd);
+      const workDate = todayIso();
+      const [{ policies }, { scheduledBreaks }] = await Promise.all([
+        loadShiftPolicies(supabase as never),
+        loadResolvedBreaksForEmployee(supabase as never, userId, workDate),
+      ]);
+      const shift = shiftSummaryFor(policies, workDate, userId);
+      const slots = buildDaySlotsForShift(
+        shift.shiftStart,
+        shift.shiftEnd,
+        toScheduledBreakWindows(scheduledBreaks),
+      );
 
       let existingSameTimes = false;
       if (data.id) {
@@ -497,11 +513,11 @@ export const saveTaskEntry = createServerFn({ method: "POST" })
 
     const { data: row, error } = data.id
       ? await supabase
-          .from("task_entries")
-          .update(payload)
-          .eq("id", data.id)
-          .select(ENTRY_SELECT)
-          .single()
+        .from("task_entries")
+        .update(payload)
+        .eq("id", data.id)
+        .select(ENTRY_SELECT)
+        .single()
       : await supabase.from("task_entries").insert(payload).select(ENTRY_SELECT).single();
     if (error) throw error;
 
@@ -638,6 +654,7 @@ export const startBreak = createServerFn({ method: "POST" })
       category: string;
       note?: string | null;
       requestId?: string | null;
+      policyId?: string | null;
     }) => {
       if (!input?.category) throw new Error("Pick a break type.");
       return input;
@@ -649,6 +666,7 @@ export const startBreak = createServerFn({ method: "POST" })
       data: {
         category: data.category as any,
         requestId: data.requestId,
+        policyId: data.policyId,
       },
       context,
     } as any);
@@ -688,6 +706,9 @@ export const raiseBlocker = createServerFn({ method: "POST" })
     if (!day?.check_in_at) throw new Error("Check in before raising a blocker.");
 
     const allocations = await loadWorkableAllocations(supabase, userId);
+    if (data.allocationId && !allocations.some((a) => a.id === data.allocationId)) {
+      throw new Error("That project assignment is no longer active for raising blockers.");
+    }
     const allocation = allocations.find((a) => a.id === data.allocationId) ?? allocations[0] ?? null;
 
     const { leadId, source } = await resolveWorkLead(
@@ -889,49 +910,49 @@ export const saveEodReport = createServerFn({ method: "POST" })
     const achievement =
       eodMode === "annotation"
         ? computeTargetAchievement({
-            taskMinutes: metrics.taskMinutes,
-            unitsCompleted: metrics.unitsCompleted,
-            unitsApproved:
-              (entries ?? []).reduce((s, e) => s + Number(e.units_approved ?? 0), 0) || null,
-            unitsRejected:
-              (entries ?? []).reduce((s, e) => s + Number(e.units_rejected ?? 0), 0) || null,
-            targets: aggregateAllocationTargets(allocations),
-          })
+          taskMinutes: metrics.taskMinutes,
+          unitsCompleted: metrics.unitsCompleted,
+          unitsApproved:
+            (entries ?? []).reduce((s, e) => s + Number(e.units_approved ?? 0), 0) || null,
+          unitsRejected:
+            (entries ?? []).reduce((s, e) => s + Number(e.units_rejected ?? 0), 0) || null,
+          targets: aggregateAllocationTargets(allocations),
+        })
         : null;
 
     const problems = data.submit
       ? validateEodSubmission({
-          mode: eodMode,
-          checkedIn: Boolean(day.check_in_at),
-          checkedOut: Boolean(day.check_out_at),
-          metrics,
-          hasOpenBreak: Boolean(openBreak),
-          highlights: data.highlights ?? "",
-          tomorrowPlan: data.tomorrowPlan ?? "",
-          openBlockers: (openBlockers ?? []).length,
-        })
+        mode: eodMode,
+        checkedIn: Boolean(day.check_in_at),
+        checkedOut: Boolean(day.check_out_at),
+        metrics,
+        hasOpenBreak: Boolean(openBreak),
+        highlights: data.highlights ?? "",
+        tomorrowPlan: data.tomorrowPlan ?? "",
+        openBlockers: (openBlockers ?? []).length,
+      })
       : [];
     if (problems.length > 0) throw new Error(`EOD_INVALID::${JSON.stringify(problems)}`);
 
     const annotationSummary =
       eodMode === "annotation"
         ? {
-            projects: annotationCtx.allocations
-              .filter((a) => a.projectWorkType === "annotation")
-              .map((a) => ({
-                project_id: a.projectId,
-                code: a.projectCode,
-                name: a.projectName,
-                units_submitted: (entries ?? [])
-                  .filter((e) => e.project_id === a.projectId)
-                  .reduce((s, e) => s + Number(e.units_completed ?? 0), 0),
-                daily_target: a.dailyTarget,
-                hourly_target: a.hourlyTarget,
-              })),
-            hours_worked: Math.round((metrics.taskMinutes / 60) * 100) / 100,
-            units_submitted: metrics.unitsCompleted,
-            entries_pending_review: (entries ?? []).length,
-          }
+          projects: annotationCtx.allocations
+            .filter((a) => a.projectWorkType === "annotation" && a.projectStatus === "active")
+            .map((a) => ({
+              project_id: a.projectId,
+              code: a.projectCode,
+              name: a.projectName,
+              units_submitted: (entries ?? [])
+                .filter((e) => e.project_id === a.projectId)
+                .reduce((s, e) => s + Number(e.units_completed ?? 0), 0),
+              daily_target: a.dailyTarget,
+              hourly_target: a.hourlyTarget,
+            })),
+          hours_worked: Math.round((metrics.taskMinutes / 60) * 100) / 100,
+          units_submitted: metrics.unitsCompleted,
+          entries_pending_review: (entries ?? []).length,
+        }
         : null;
 
     const payload = {
@@ -961,11 +982,11 @@ export const saveEodReport = createServerFn({ method: "POST" })
 
     const { data: row, error } = existing
       ? await supabase
-          .from("eod_reports")
-          .update(payload)
-          .eq("id", existing.id)
-          .select("*")
-          .single()
+        .from("eod_reports")
+        .update(payload)
+        .eq("id", existing.id)
+        .select("*")
+        .single()
       : await supabase.from("eod_reports").insert(payload).select("*").single();
     if (error) throw error;
 
@@ -1148,6 +1169,8 @@ export const listMyNotifications = createServerFn({ method: "GET" })
       return {
         ...row,
         actor_id: null,
+        title: protectedIds.has(row.actor_id ?? "") ? "System notification" : row.title,
+        body: null,
         action_url: null,
         metadata: { ...meta, employeeId: null, protectedSubject: true },
       };

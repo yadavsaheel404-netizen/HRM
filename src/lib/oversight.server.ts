@@ -378,7 +378,7 @@ export async function loadOversightRows(
     supabase
       .from("project_allocations")
       .select(
-        "user_id, project_id, start_date, end_date, hours_per_day, daily_task_target, quality_target_pct, max_rejection_rate_pct, projects(code, hourly_task_target, daily_task_target, quality_target_pct, max_rejection_rate_pct)",
+        "user_id, project_id, start_date, end_date, hours_per_day, daily_task_target, quality_target_pct, max_rejection_rate_pct, projects(code, status, hourly_task_target, daily_task_target, quality_target_pct, max_rejection_rate_pct)",
       )
       .in("user_id", userIds)
       .neq("status", "ended"),
@@ -636,10 +636,15 @@ export async function loadOversightRows(
       }
     } else {
       const userAllocs = (allocationsByUser.get(day.user_id) ?? []).filter(
-        (a) =>
-          a.start_date <= day.work_date &&
-          (!a.end_date || a.end_date >= day.work_date) &&
-          (!filter.projectId || a.project_id === filter.projectId),
+        (a) => {
+          const p = a.projects as { status?: string | null } | null;
+          return (
+            (!p?.status || p.status === "active") &&
+            a.start_date <= day.work_date &&
+            (!a.end_date || a.end_date >= day.work_date) &&
+            (!filter.projectId || a.project_id === filter.projectId)
+          );
+        },
       );
       const firstAlloc = userAllocs[0];
       if (firstAlloc) {
@@ -670,18 +675,18 @@ export async function loadOversightRows(
     // 7. Structured EOD report
     const eodReport: OversightEodReport | null = dayEod
       ? {
-          id: dayEod.id,
-          highlights: dayEod.highlights,
-          challenges: dayEod.challenges,
-          tomorrowPlan: dayEod.tomorrow_plan,
-          supportNeeded: dayEod.support_needed,
-          status: dayEod.status,
-          submittedAt: dayEod.submitted_at,
-          reviewedAt: dayEod.reviewed_at,
-          reviewedBy: dayEod.reviewed_by,
-          reviewerName: dayEod.reviewed_by ? nameOf(names, dayEod.reviewed_by) : null,
-          reviewNote: dayEod.review_note,
-        }
+        id: dayEod.id,
+        highlights: dayEod.highlights,
+        challenges: dayEod.challenges,
+        tomorrowPlan: dayEod.tomorrow_plan,
+        supportNeeded: dayEod.support_needed,
+        status: dayEod.status,
+        submittedAt: dayEod.submitted_at,
+        reviewedAt: dayEod.reviewed_at,
+        reviewedBy: dayEod.reviewed_by,
+        reviewerName: dayEod.reviewed_by ? nameOf(names, dayEod.reviewed_by) : null,
+        reviewNote: dayEod.review_note,
+      }
       : null;
 
     // 8. Structured blockers
@@ -775,10 +780,10 @@ export function summariseRows(rows: OversightRow[]): WorkforceSummary {
   const avgAchievement =
     withPct.length > 0
       ? Math.round(
-          (withPct.reduce((s, r) => s + (r.achievement.dailyAchievementPct ?? 0), 0) /
-            withPct.length) *
-            10,
-        ) / 10
+        (withPct.reduce((s, r) => s + (r.achievement.dailyAchievementPct ?? 0), 0) /
+          withPct.length) *
+        10,
+      ) / 10
       : null;
 
   const byStatus: Record<string, number> = {};

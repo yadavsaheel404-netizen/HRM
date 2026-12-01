@@ -1,10 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { reconcileScheduledBreaks } from "@/lib/breaks.functions";
 import {
-  AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -13,8 +11,6 @@ import {
   Play,
   Sparkles,
   Utensils,
-  Volume2,
-  VolumeX,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -29,26 +25,19 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Progress } from "@/components/ui/progress";
 import { Textarea } from "@/components/ui/textarea";
 import {
   BREAK_CATEGORY_DISPLAY,
-  evaluateBreakWindow,
-  formatDurationHms,
   formatDurationHuman,
-  formatOvertimeHms,
   formatTimeWithSecondsIst,
   type ValidBreakCategory,
 } from "@/lib/breaks/break-management";
 import {
-  isAlarmMuted,
-  startOvertimeAlarm,
-  stopOvertimeAlarm,
-  toggleAlarmMute,
-} from "@/lib/breaks/audio-alarm";
+  evaluateDynamicScheduledBreakWindow,
+  type ResolvedScheduledBreak,
+} from "@/lib/breaks/break-policy";
 import {
   cancelPersonalizedBreak,
-  endBreak,
   requestPersonalizedBreak,
   startBreak,
 } from "@/lib/daily.functions";
@@ -64,6 +53,11 @@ export type BreakLogItem = {
   return_status?: string | null;
   note?: string | null;
   is_legacy?: boolean | null;
+  break_policy_id?: string | null;
+  break_policy_series_id?: string | null;
+  break_policy_name?: string | null;
+  scheduled_start_at?: string | null;
+  scheduled_end_at?: string | null;
 };
 
 export type BreakRequestItem = {
@@ -84,15 +78,24 @@ export type BreakRequestItem = {
 interface BreakTrackerProps {
   breaks: BreakLogItem[];
   breakRequests?: BreakRequestItem[];
+  scheduledBreaks?: ResolvedScheduledBreak[];
   checkedIn: boolean;
   checkedOut: boolean;
   workDate: string;
   onRefresh: () => void | Promise<void>;
 }
 
+function logMatchesPolicy(b: BreakLogItem, policy: ResolvedScheduledBreak): boolean {
+  if (b.break_policy_series_id) {
+    return b.break_policy_series_id === policy.seriesId;
+  }
+  return b.category === policy.category && b.is_legacy !== true;
+}
+
 export function BreakTracker({
   breaks,
   breakRequests = [],
+  scheduledBreaks = [],
   checkedIn,
   checkedOut,
   workDate,
@@ -101,7 +104,6 @@ export function BreakTracker({
   // Live tick state updated every 1s for accurate live countdowns
   const [nowDate, setNowDate] = useState<Date>(() => new Date());
   const [busy, setBusy] = useState<string | null>(null);
-  const [alarmMuted, setAlarmMuted] = useState<boolean>(() => isAlarmMuted());
 
   // Modal dialog state for requesting personalized break
   const [isRequestModalOpen, setIsRequestModalOpen] = useState<boolean>(false);
@@ -109,6 +111,7 @@ export function BreakTracker({
   const [customMinutes, setCustomMinutes] = useState<number>(30);
   const [customReason, setCustomReason] = useState<string>("");
   const [isHistoryExpanded, setIsHistoryExpanded] = useState<boolean>(false);
+  const reconciledSeriesRef = useRef<Set<string>>(new Set());
   const queryClient = useQueryClient();
 
   useEffect(() => {
@@ -123,46 +126,42 @@ export function BreakTracker({
     return breaks.find((b) => b.ended_at === null) ?? null;
   }, [breaks]);
 
-  // Window evaluations for fixed breaks
-  const lunchWindow = useMemo(() => {
-    return evaluateBreakWindow("lunch", nowDate, workDate);
-  }, [nowDate, workDate]);
+  // Evaluate each configured scheduled break dynamically
+  const evaluatedScheduled = useMemo(() => {
+    return scheduledBreaks.map((policy) => {
+      const takenLog = breaks.find((b) => logMatchesPolicy(b, policy)) ?? null;
+      const isActive = Boolean(openBreak && logMatchesPolicy(openBreak, policy));
+      const isCompleted = Boolean(takenLog && takenLog.ended_at !== null);
+      const windowEval = evaluateDynamicScheduledBreakWindow(policy, workDate, nowDate);
+      return {
+        policy,
+        takenLog,
+        isActive,
+        isCompleted,
+        windowEval,
+      };
+    });
+  }, [scheduledBreaks, breaks, openBreak, workDate, nowDate]);
 
-  const shortBreakWindow = useMemo(() => {
-    return evaluateBreakWindow("short_break", nowDate, workDate);
-  }, [nowDate, workDate]);
-
-  // Check if lunch or short break was already taken today
-  const hasTakenLunchToday = useMemo(() => {
-    return breaks.some((b) => b.category === "lunch" && b.is_legacy !== true);
-  }, [breaks]);
-
-  const hasTakenShortBreakToday = useMemo(() => {
-    return breaks.some((b) => b.category === "short_break" && b.is_legacy !== true);
-  }, [breaks]);
-
-  // Proactively reconcile scheduled breaks when short break or lunch window is active
+  // Proactively reconcile any currently open auto-start scheduled break once its window opens
   useEffect(() => {
-    if (shortBreakWindow.canStart && !hasTakenShortBreakToday && !openBreak && checkedIn && !checkedOut) {
-      void reconcileScheduledBreaks().then((res) => {
-        if (res?.activeBreak) {
-          void queryClient.invalidateQueries({ queryKey: ["current-active-break"] });
-          void onRefresh();
-        }
-      });
-    }
-  }, [shortBreakWindow.canStart, hasTakenShortBreakToday, openBreak, checkedIn, checkedOut, queryClient, onRefresh]);
-
-  useEffect(() => {
-    if (lunchWindow.canStart && !hasTakenLunchToday && !openBreak && checkedIn && !checkedOut) {
-      void reconcileScheduledBreaks().then((res) => {
-        if (res?.activeBreak) {
-          void queryClient.invalidateQueries({ queryKey: ["current-active-break"] });
-          void onRefresh();
-        }
-      });
-    }
-  }, [lunchWindow.canStart, hasTakenLunchToday, openBreak, checkedIn, checkedOut, queryClient, onRefresh]);
+    if (!checkedIn || checkedOut || openBreak) return;
+    const due = evaluatedScheduled.find(
+      (item) =>
+        item.policy.autoStart &&
+        item.windowEval.canStart &&
+        !item.takenLog &&
+        !reconciledSeriesRef.current.has(item.policy.seriesId),
+    );
+    if (!due) return;
+    reconciledSeriesRef.current.add(due.policy.seriesId);
+    void reconcileScheduledBreaks().then((res) => {
+      if (res?.activeBreak) {
+        void queryClient.invalidateQueries({ queryKey: ["current-active-break"] });
+        void onRefresh();
+      }
+    });
+  }, [evaluatedScheduled, checkedIn, checkedOut, openBreak, queryClient, onRefresh]);
 
   // Latest personalized break request for today
   const latestPersonalRequest = useMemo(() => {
@@ -174,60 +173,7 @@ export function BreakTracker({
     return latestPersonalRequest?.status === "approved";
   }, [latestPersonalRequest]);
 
-  // Active break countdown & overtime calculations
-  const activeBreakStats = useMemo(() => {
-    if (!openBreak) return null;
-    const startMs = new Date(openBreak.started_at).getTime();
-    const nowMs = nowDate.getTime();
-
-    // Determine expected end
-    let expectedMs: number;
-    if (openBreak.expected_end_at) {
-      expectedMs = new Date(openBreak.expected_end_at).getTime();
-    } else if (openBreak.category === "lunch") {
-      expectedMs = new Date(`${workDate}T14:30:00+05:30`).getTime();
-    } else if (openBreak.category === "short_break") {
-      expectedMs = new Date(`${workDate}T17:00:00+05:30`).getTime();
-    } else {
-      const allowedMins = openBreak.allowed_minutes || 15;
-      expectedMs = startMs + allowedMins * 60_000;
-    }
-
-    const totalAllowedSeconds = Math.max(1, Math.round((expectedMs - startMs) / 1000));
-    const elapsedSeconds = Math.max(0, Math.round((nowMs - startMs) / 1000));
-    const isOvertime = nowMs > expectedMs;
-    const remainingSeconds = isOvertime ? 0 : Math.max(0, Math.round((expectedMs - nowMs) / 1000));
-    const overtimeSeconds = isOvertime ? Math.round((nowMs - expectedMs) / 1000) : 0;
-    const progressPercent = Math.min(100, Math.round((elapsedSeconds / totalAllowedSeconds) * 100));
-
-    return {
-      startMs,
-      expectedMs,
-      isOvertime,
-      remainingSeconds,
-      overtimeSeconds,
-      elapsedSeconds,
-      progressPercent,
-      expectedEndIso: new Date(expectedMs).toISOString(),
-    };
-  }, [openBreak, nowDate, workDate]);
-
-  // Overtime audio alarm trigger & cleanup
-  useEffect(() => {
-    if (activeBreakStats?.isOvertime) {
-      if (!alarmMuted) {
-        startOvertimeAlarm();
-      }
-    } else {
-      stopOvertimeAlarm();
-    }
-    return () => {
-      stopOvertimeAlarm();
-    };
-  }, [activeBreakStats?.isOvertime, alarmMuted]);
-
-  // Handlers
-  async function handleStartFixedBreak(category: "lunch" | "short_break") {
+  async function handleStartScheduledBreak(policy: ResolvedScheduledBreak) {
     if (!checkedIn) {
       toast.error("You must check in before taking a break.");
       return;
@@ -236,15 +182,22 @@ export function BreakTracker({
       toast.error("Cannot take a break after checkout.");
       return;
     }
-    setBusy(`start-${category}`);
+    setBusy(`start-${policy.id}`);
     try {
-      await startBreak({ data: { category } });
-      toast.success(
-        `${category === "lunch" ? "Lunch Break" : "Short Break"} started. Live timer running.`,
-      );
+      if (policy.autoStart) {
+        const res = await reconcileScheduledBreaks();
+        if (res?.activeBreak) {
+          await queryClient.invalidateQueries({ queryKey: ["current-active-break"] });
+          await onRefresh();
+          return;
+        }
+      }
+      await startBreak({ data: { category: policy.category, policyId: policy.id } });
+      await queryClient.invalidateQueries({ queryKey: ["current-active-break"] });
+      toast.success(`${policy.name} started. Live timer running.`);
       await onRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to start break.");
+      toast.error(err instanceof Error ? err.message : `Failed to start ${policy.name}.`);
     } finally {
       setBusy(null);
     }
@@ -263,32 +216,11 @@ export function BreakTracker({
           requestId: latestPersonalRequest.id,
         },
       });
+      await queryClient.invalidateQueries({ queryKey: ["current-active-break"] });
       toast.success("Personalized break started. Countdown running.");
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to start personalized break.");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleEndBreak() {
-    if (!openBreak) return;
-    setBusy("end-break");
-    try {
-      stopOvertimeAlarm();
-      const res = await endBreak({ data: { id: openBreak.id } });
-      const b = (res as any)?.break;
-      if (b?.return_status === "late_return" && b.overtime_seconds > 0) {
-        toast.warning(
-          `Break completed with ${formatDurationHuman(b.overtime_seconds)} overtime (Late Return).`,
-        );
-      } else {
-        toast.success("Break completed on time. Welcome back!");
-      }
-      await onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to complete break.");
     } finally {
       setBusy(null);
     }
@@ -337,12 +269,6 @@ export function BreakTracker({
     }
   }
 
-  function handleMuteToggle() {
-    const muted = toggleAlarmMute();
-    setAlarmMuted(muted);
-    toast.info(muted ? "Overtime alarm muted." : "Overtime alarm sound enabled.");
-  }
-
   const totalReqMinutes = customHours * 60 + customMinutes;
 
   return (
@@ -354,7 +280,9 @@ export function BreakTracker({
               <Coffee className="size-5 text-primary" /> Daily Breaks
             </CardTitle>
             <CardDescription className="text-sm">
-              Standardized daily schedule with server-authoritative timers and manual return confirmation.
+              {scheduledBreaks.length > 0
+                ? "Organization-configured daily break schedule with server-authoritative timers and manual return confirmation."
+                : "No scheduled company breaks are configured for today. Personalized Break requests remain available."}
             </CardDescription>
           </div>
           <Badge variant="outline" className="font-mono text-xs text-muted-foreground border-border/80">
@@ -364,9 +292,6 @@ export function BreakTracker({
       </CardHeader>
 
       <CardContent className="space-y-6">
-        {/* ============================================================== */}
-        {/* DAILY BREAKS (Scheduled & Personalized)                        */}
-        {/* ============================================================== */}
         <div>
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
@@ -384,213 +309,133 @@ export function BreakTracker({
               openBreak ? "opacity-50 pointer-events-none" : ""
             }`}
           >
-            {/* ------------------------------------------------------------ */}
-            {/* CARD 1: LUNCH BREAK                                          */}
-            {/* ------------------------------------------------------------ */}
-            <div className="rounded-xl border border-border bg-card p-5 flex flex-col justify-between hover:border-border/80 hover:shadow-sm transition-all">
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div className="p-2 rounded-lg bg-red-500/10 text-red-600 dark:bg-red-500/20">
-                      <Utensils className="size-4" />
+            {/* Dynamic Scheduled Break Cards (0 when none configured) */}
+            {evaluatedScheduled.map(({ policy, isActive, isCompleted, windowEval }) => {
+              const isMeal = policy.category === "lunch";
+              const Icon = isMeal ? Utensils : Coffee;
+
+              return (
+                <div
+                  key={policy.id}
+                  className="rounded-xl border border-border bg-card p-5 flex flex-col justify-between hover:border-border/80 hover:shadow-sm transition-all"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div
+                          className={`p-2 rounded-lg ${
+                            isMeal
+                              ? "bg-red-500/10 text-red-600 dark:bg-red-500/20"
+                              : "bg-neutral-500/10 text-foreground dark:bg-neutral-500/20"
+                          }`}
+                        >
+                          <Icon className="size-4" />
+                        </div>
+                        <div>
+                          <h4 className="font-semibold text-base text-foreground leading-snug">
+                            {policy.name}
+                          </h4>
+                          <p className="text-xs text-muted-foreground font-mono">
+                            {policy.windowLabel}
+                          </p>
+                        </div>
+                      </div>
+                      {isCompleted ? (
+                        <Badge
+                          variant="outline"
+                          className="border-emerald-500/30 text-emerald-600 bg-emerald-500/5 text-xs font-medium"
+                        >
+                          Completed
+                        </Badge>
+                      ) : isActive ? (
+                        <Badge variant="warning" className="text-xs font-medium animate-pulse">
+                          Active
+                        </Badge>
+                      ) : !windowEval.canStart && windowEval.code === "after_window" ? (
+                        <Badge variant="outline" className="text-xs text-muted-foreground">
+                          Missed
+                        </Badge>
+                      ) : (
+                        <Badge
+                          variant="outline"
+                          className="border-primary/30 text-primary bg-primary/5 text-xs font-medium"
+                        >
+                          Scheduled
+                        </Badge>
+                      )}
                     </div>
-                    <div>
-                      <h4 className="font-semibold text-base text-foreground leading-snug">
-                        Lunch Break
-                      </h4>
-                      <p className="text-xs text-muted-foreground font-mono">
-                        1:30 PM – 2:30 PM IST
-                      </p>
+
+                    <div className="space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between text-muted-foreground">
+                        <span>Standard duration:</span>
+                        <span className="font-medium text-foreground">
+                          {policy.durationMinutes} minutes max
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-muted-foreground">
+                        <span>Return deadline:</span>
+                        <span className="font-medium text-foreground">
+                          Fixed {policy.returnLabel}
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                  {hasTakenLunchToday ? (
-                    <Badge variant="outline" className="border-emerald-500/30 text-emerald-600 bg-emerald-500/5 text-xs font-medium">
-                      Completed
-                    </Badge>
-                  ) : openBreak?.category === "lunch" ? (
-                    <Badge variant="warning" className="text-xs font-medium animate-pulse">
-                      Active
-                    </Badge>
-                  ) : !lunchWindow.canStart && lunchWindow.code === "after_window" ? (
-                    <Badge variant="outline" className="text-xs text-muted-foreground">
-                      Missed
-                    </Badge>
-                  ) : (
-                    <Badge variant="outline" className="border-primary/30 text-primary bg-primary/5 text-xs font-medium">
-                      Scheduled
-                    </Badge>
-                  )}
-                </div>
 
-                <div className="space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between text-muted-foreground">
-                    <span>Standard duration:</span>
-                    <span className="font-medium text-foreground">60 minutes max</span>
-                  </div>
-                  <div className="flex items-center justify-between text-muted-foreground">
-                    <span>Return deadline:</span>
-                    <span className="font-medium text-foreground">Fixed 2:30 PM IST</span>
-                  </div>
-                </div>
-
-                {/* Helpful status indicator */}
-                <div className="pt-2 border-t border-border/50 text-xs min-h-[38px] flex items-center">
-                  {hasTakenLunchToday ? (
-                    <span className="text-muted-foreground">Completed for today. Exactly 1 lunch allowed per day.</span>
-                  ) : openBreak?.category === "lunch" ? (
-                    <span className="text-primary font-medium flex items-center gap-1.5">
-                      <Hourglass className="size-3.5 shrink-0" /> Full-screen timer active · End break to return.
-                    </span>
-                  ) : !lunchWindow.canStart ? (
-                    <span className="text-muted-foreground flex items-center gap-1.5">
-                      <Clock className="size-3.5 shrink-0" /> {lunchWindow.reason}
-                    </span>
-                  ) : (
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1.5">
-                      <Hourglass className="size-3.5 shrink-0" /> Open now · {formatDurationHuman(lunchWindow.timeRemainingSeconds)} available
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="pt-4 mt-auto">
-                <div className="rounded-lg border border-border/80 bg-muted/40 p-2.5 text-center text-xs">
-                  {hasTakenLunchToday ? (
-                    <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                      ✓ Lunch completed for today
-                    </span>
-                  ) : openBreak?.category === "lunch" ? (
-                    <span className="font-semibold text-primary animate-pulse">
-                      ● Active (Click End Break in timer)
-                    </span>
-                  ) : lunchWindow.canStart && checkedIn && !checkedOut ? (
-                    <Button
-                      size="sm"
-                      className="w-full bg-red-600 hover:bg-red-700 text-white font-semibold text-xs h-8"
-                      onClick={async () => {
-                        const res = await reconcileScheduledBreaks();
-                        if (res?.activeBreak) {
-                          await queryClient.invalidateQueries({ queryKey: ["current-active-break"] });
-                          await onRefresh();
-                        }
-                      }}
-                    >
-                      Enter Full-Screen Lunch Break
-                    </Button>
-                  ) : (
-                    <span className="text-muted-foreground">
-                      Automatically starts at <strong className="text-foreground">1:30 PM IST</strong>
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* ------------------------------------------------------------ */}
-            {/* CARD 2: SHORT BREAK                                          */}
-            {/* ------------------------------------------------------------ */}
-            <div className="rounded-xl border border-border bg-card p-5 flex flex-col justify-between hover:border-border/80 hover:shadow-sm transition-all">
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div className="p-2 rounded-lg bg-neutral-500/10 text-foreground dark:bg-neutral-500/20">
-                      <Coffee className="size-4" />
-                    </div>
-                    <div>
-                      <h4 className="font-semibold text-base text-foreground leading-snug">
-                        Short Break
-                      </h4>
-                      <p className="text-xs text-muted-foreground font-mono">
-                        4:45 PM – 5:00 PM IST
-                      </p>
+                    <div className="pt-2 border-t border-border/50 text-xs min-h-[38px] flex items-center">
+                      {isCompleted ? (
+                        <span className="text-muted-foreground">
+                          Completed for today. One {policy.name.toLowerCase()} per day.
+                        </span>
+                      ) : isActive ? (
+                        <span className="text-primary font-medium flex items-center gap-1.5">
+                          <Hourglass className="size-3.5 shrink-0" /> Full-screen timer active · End break to return.
+                        </span>
+                      ) : !windowEval.canStart ? (
+                        <span className="text-muted-foreground flex items-center gap-1.5">
+                          <Clock className="size-3.5 shrink-0" /> {windowEval.reason}
+                        </span>
+                      ) : (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1.5">
+                          <Hourglass className="size-3.5 shrink-0" /> Open now ·{" "}
+                          {formatDurationHuman(windowEval.timeRemainingSeconds)} available
+                        </span>
+                      )}
                     </div>
                   </div>
-                  {hasTakenShortBreakToday ? (
-                    <Badge variant="outline" className="border-emerald-500/30 text-emerald-600 bg-emerald-500/5 text-xs font-medium">
-                      Completed
-                    </Badge>
-                  ) : openBreak?.category === "short_break" ? (
-                    <Badge variant="warning" className="text-xs font-medium animate-pulse">
-                      Active
-                    </Badge>
-                  ) : !shortBreakWindow.canStart && shortBreakWindow.code === "after_window" ? (
-                    <Badge variant="outline" className="text-xs text-muted-foreground">
-                      Missed
-                    </Badge>
-                  ) : (
-                    <Badge variant="outline" className="border-primary/30 text-primary bg-primary/5 text-xs font-medium">
-                      Scheduled
-                    </Badge>
-                  )}
-                </div>
 
-                <div className="space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between text-muted-foreground">
-                    <span>Standard duration:</span>
-                    <span className="font-medium text-foreground">15 minutes max</span>
+                  <div className="pt-4 mt-auto">
+                    <div className="rounded-lg border border-border/80 bg-muted/40 p-2.5 text-center text-xs">
+                      {isCompleted ? (
+                        <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                          ✓ {policy.name} completed for today
+                        </span>
+                      ) : isActive ? (
+                        <span className="font-semibold text-primary animate-pulse">
+                          ● Active (Click End Break in timer)
+                        </span>
+                      ) : windowEval.canStart && checkedIn && !checkedOut ? (
+                        <Button
+                          size="sm"
+                          disabled={busy === `start-${policy.id}`}
+                          className="w-full bg-red-600 hover:bg-red-700 text-white font-semibold text-xs h-8"
+                          onClick={() => void handleStartScheduledBreak(policy)}
+                        >
+                          Enter Full-Screen {policy.name}
+                        </Button>
+                      ) : (
+                        <span className="text-muted-foreground">
+                          {policy.autoStart ? "Automatically starts at " : "Window opens at "}
+                          <strong className="text-foreground">
+                            {policy.windowLabel.split(" – ")[0]} IST
+                          </strong>
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between text-muted-foreground">
-                    <span>Return deadline:</span>
-                    <span className="font-medium text-foreground">Fixed 5:00 PM IST</span>
-                  </div>
                 </div>
+              );
+            })}
 
-                {/* Helpful status indicator */}
-                <div className="pt-2 border-t border-border/50 text-xs min-h-[38px] flex items-center">
-                  {hasTakenShortBreakToday ? (
-                    <span className="text-muted-foreground">Completed for today. Exactly 1 short break allowed per day.</span>
-                  ) : openBreak?.category === "short_break" ? (
-                    <span className="text-primary font-medium flex items-center gap-1.5">
-                      <Hourglass className="size-3.5 shrink-0" /> Full-screen timer active · End break to return.
-                    </span>
-                  ) : !shortBreakWindow.canStart ? (
-                    <span className="text-muted-foreground flex items-center gap-1.5">
-                      <Clock className="size-3.5 shrink-0" /> {shortBreakWindow.reason}
-                    </span>
-                  ) : (
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1.5">
-                      <Hourglass className="size-3.5 shrink-0" /> Open now · {formatDurationHuman(shortBreakWindow.timeRemainingSeconds)} available
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="pt-4 mt-auto">
-                <div className="rounded-lg border border-border/80 bg-muted/40 p-2.5 text-center text-xs">
-                  {hasTakenShortBreakToday ? (
-                    <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                      ✓ Short break completed for today
-                    </span>
-                  ) : openBreak?.category === "short_break" ? (
-                    <span className="font-semibold text-primary animate-pulse">
-                      ● Active (Click End Break in timer)
-                    </span>
-                  ) : shortBreakWindow.canStart && checkedIn && !checkedOut ? (
-                    <Button
-                      size="sm"
-                      className="w-full bg-red-600 hover:bg-red-700 text-white font-semibold text-xs h-8"
-                      onClick={async () => {
-                        const res = await reconcileScheduledBreaks();
-                        if (res?.activeBreak) {
-                          await queryClient.invalidateQueries({ queryKey: ["current-active-break"] });
-                          await onRefresh();
-                        }
-                      }}
-                    >
-                      Enter Full-Screen Short Break
-                    </Button>
-                  ) : (
-                    <span className="text-muted-foreground">
-                      Automatically starts at <strong className="text-foreground">4:45 PM IST</strong>
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* ------------------------------------------------------------ */}
-            {/* CARD 3: PERSONALIZED BREAK                                   */}
-            {/* ------------------------------------------------------------ */}
+            {/* Always-available Independent Personalized Break Card */}
             <div className="rounded-xl border border-border bg-card p-5 flex flex-col justify-between hover:border-border/80 hover:shadow-sm transition-all">
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-2">
@@ -603,7 +448,7 @@ export function BreakTracker({
                         Personalized Break
                       </h4>
                       <p className="text-xs text-muted-foreground">
-                        Custom duration & reason
+                        Custom duration &amp; reason
                       </p>
                     </div>
                   </div>
@@ -628,7 +473,6 @@ export function BreakTracker({
                   <p>Request a custom duration and reason. Requires prior review and approval by HR or Admin.</p>
                 </div>
 
-                {/* Helpful status indicator */}
                 <div className="pt-2 border-t border-border/50 text-xs min-h-[38px] flex items-center">
                   {hasApprovedPersonalRequest ? (
                     <span className="text-emerald-600 dark:text-emerald-400 font-medium">
@@ -688,9 +532,7 @@ export function BreakTracker({
           </div>
         </div>
 
-        {/* ============================================================== */}
-        {/* 3. COLLAPSIBLE TODAY'S BREAK LOG (Collapsed by default)        */}
-        {/* ============================================================== */}
+        {/* Collapsible Today's Break History */}
         <div className="pt-2 border-t border-border/60">
           <button
             type="button"
@@ -753,12 +595,16 @@ export function BreakTracker({
                           const durationSeconds = b.ended_at
                             ? Math.max(0, Math.round((new Date(b.ended_at).getTime() - new Date(b.started_at).getTime()) / 1000))
                             : null;
+                          const displayName =
+                            b.break_policy_name?.trim() ||
+                            BREAK_CATEGORY_DISPLAY[b.category as ValidBreakCategory] ||
+                            b.category.replace(/_/g, " ");
 
                           return (
                             <tr key={b.id} className="hover:bg-muted/30 transition-colors">
                               <td className="py-2.5 px-3 font-medium text-foreground">
                                 <div className="flex items-center gap-1.5">
-                                  <span>{BREAK_CATEGORY_DISPLAY[b.category as ValidBreakCategory] || b.category.replace("_", " ")}</span>
+                                  <span>{displayName}</span>
                                   {b.is_legacy && (
                                     <Badge variant="outline" className="text-[10px] px-1 py-0 text-muted-foreground border-border">
                                       Legacy
@@ -813,9 +659,7 @@ export function BreakTracker({
         </div>
       </CardContent>
 
-      {/* ============================================================== */}
-      {/* 4. CLEAN ACCESSIBLE DIALOG MODAL: REQUEST PERSONALIZED BREAK   */}
-      {/* ============================================================== */}
+      {/* Request Personalized Break Modal */}
       <Dialog open={isRequestModalOpen} onOpenChange={setIsRequestModalOpen}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>

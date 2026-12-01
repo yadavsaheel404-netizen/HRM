@@ -119,42 +119,46 @@ export const registerDocument = createServerFn({ method: "POST" })
 
     // Notify HR reviewers with direct deep link to Employee Profile -> Documents
     try {
-      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { notify } = await import("./daily-queries.server");
-      const [{ data: uploader }, { data: hrRoles }] = await Promise.all([
-        supabaseAdmin.from("profiles").select("full_name").eq("id", context.userId).maybeSingle(),
-        supabaseAdmin.from("user_roles").select("user_id").eq("role", "hr"),
-      ]);
-      const empName = uploader?.full_name?.trim() || "An employee";
-      const docLabel = DOCUMENT_TYPE_LABELS[data.docType as DocumentType] ?? "KYC Document";
-      const docId = insertedDoc?.id ?? null;
-      const actionUrl = docId
-        ? `/workforce/${context.userId}?section=documents&docId=${docId}`
-        : `/workforce/${context.userId}?section=documents`;
-      const recipients = Array.from(
-        new Set((hrRoles ?? []).map((r) => r.user_id).filter((id) => id && id !== context.userId)),
-      );
-      await Promise.all(
-        recipients.map((hrId) =>
-          notify(supabaseAdmin, {
-            userId: hrId,
-            actorId: context.userId,
-            type: "kyc.submitted",
-            title: `${empName} uploaded ${docLabel}`,
-            body: "Document uploaded and pending KYC review.",
-            entityType: "document",
-            entityId: docId,
-            section: "documents",
-            actionLabel: "Review Documents",
-            actionUrl,
-            metadata: {
-              employeeId: context.userId,
-              docType: data.docType,
-              ...(docId ? { docId } : {}),
-            },
-          }),
-        ),
-      );
+      const { isProtectedAccountId, loadProtectedAccountIds } = await import("./work-type.server");
+      const protectedIds = await loadProtectedAccountIds(context.supabase);
+      if (!isProtectedAccountId(context.userId, protectedIds)) {
+        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+        const { notify } = await import("./daily-queries.server");
+        const [{ data: uploader }, { data: hrRoles }] = await Promise.all([
+          supabaseAdmin.from("profiles").select("full_name").eq("id", context.userId).maybeSingle(),
+          supabaseAdmin.from("user_roles").select("user_id").eq("role", "hr"),
+        ]);
+        const empName = uploader?.full_name?.trim() || "An employee";
+        const docLabel = DOCUMENT_TYPE_LABELS[data.docType as DocumentType] ?? "KYC Document";
+        const docId = insertedDoc?.id ?? null;
+        const actionUrl = docId
+          ? `/workforce/${context.userId}?section=documents&docId=${docId}`
+          : `/workforce/${context.userId}?section=documents`;
+        const recipients = Array.from(
+          new Set((hrRoles ?? []).map((r) => r.user_id).filter((id) => id && id !== context.userId)),
+        );
+        await Promise.all(
+          recipients.map((hrId) =>
+            notify(supabaseAdmin, {
+              userId: hrId,
+              actorId: context.userId,
+              type: "kyc.submitted",
+              title: `${empName} uploaded ${docLabel}`,
+              body: "Document uploaded and pending KYC review.",
+              entityType: "document",
+              entityId: docId,
+              section: "documents",
+              actionLabel: "Review Documents",
+              actionUrl,
+              metadata: {
+                employeeId: context.userId,
+                docType: data.docType,
+                ...(docId ? { docId } : {}),
+              },
+            }),
+          ),
+        );
+      }
     } catch {
       // In-app notification delivery is best-effort and must never fail upload registration.
     }

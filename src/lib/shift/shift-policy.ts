@@ -23,8 +23,15 @@ export const BASELINE_SHIFT_START = "10:00";
 export const BASELINE_SHIFT_END = "18:00";
 export const BASELINE_EFFECTIVE_FROM = "2000-01-01";
 
-/** Fixed scheduled breaks (IST minutes from midnight). Mirrors break-management windows. */
-export const SCHEDULED_BREAKS = [
+/** Fixed baseline scheduled breaks (IST minutes from midnight). Used when no dynamic break schedule is passed. */
+export type ScheduledBreakWindow = {
+  kind: string;
+  label: string;
+  startMinutes: number;
+  endMinutes: number;
+};
+
+export const SCHEDULED_BREAKS: readonly ScheduledBreakWindow[] = [
   { kind: "lunch", label: "Lunch", startMinutes: 13 * 60 + 30, endMinutes: 14 * 60 + 30 },
   { kind: "short_break", label: "Short Break", startMinutes: 16 * 60 + 45, endMinutes: 17 * 60 },
 ] as const;
@@ -259,7 +266,7 @@ export function computeLateArrival(checkInAt: string, workDate: string, shiftSta
 /* Annotation hourly slots                                             */
 /* ------------------------------------------------------------------ */
 
-export type ScheduledBreakKind = (typeof SCHEDULED_BREAKS)[number]["kind"];
+export type ScheduledBreakKind = string;
 
 export type GeneratedSlot = {
   /** Stable key. "HH-HH" when both edges are on the hour, else "HHMM-HHMM". */
@@ -277,6 +284,7 @@ export type GeneratedSlot = {
   /** True when the whole slot is scheduled break time — no output is required. */
   isScheduledBreakOnly: boolean;
   breakKinds: ScheduledBreakKind[];
+  breakLabels?: string[] | undefined;
 };
 
 const label12Compact = (minutes: number) => {
@@ -295,21 +303,40 @@ export function slotKeyFor(startMinutes: number, endMinutes: number): string {
   return `${hm(startMinutes)}-${hm(endMinutes)}`;
 }
 
-/** Union length of [start,end) ∩ scheduled breaks, counting each break independently. */
+/** Union length of [start,end) ∩ scheduled breaks, counting overlapping intervals once. */
 export function scheduledBreakOverlap(
   startMinutes: number,
   endMinutes: number,
-): { minutes: number; kinds: ScheduledBreakKind[] } {
-  let minutes = 0;
+  breaks: readonly ScheduledBreakWindow[] = SCHEDULED_BREAKS,
+): { minutes: number; kinds: ScheduledBreakKind[]; labels: string[] } {
+  const intervals: Array<{ s: number; e: number }> = [];
   const kinds: ScheduledBreakKind[] = [];
-  for (const b of SCHEDULED_BREAKS) {
-    const overlap = Math.min(endMinutes, b.endMinutes) - Math.max(startMinutes, b.startMinutes);
-    if (overlap > 0) {
-      minutes += overlap;
+  const labels: string[] = [];
+  for (const b of breaks) {
+    const s = Math.max(startMinutes, b.startMinutes);
+    const e = Math.min(endMinutes, b.endMinutes);
+    if (e > s) {
+      intervals.push({ s, e });
       kinds.push(b.kind);
+      labels.push(b.label);
     }
   }
-  return { minutes, kinds };
+  if (intervals.length === 0) return { minutes: 0, kinds, labels };
+  intervals.sort((a, b) => a.s - b.s || a.e - b.e);
+  let minutes = 0;
+  let curS = intervals[0]!.s;
+  let curE = intervals[0]!.e;
+  for (const iv of intervals.slice(1)) {
+    if (iv.s <= curE) {
+      curE = Math.max(curE, iv.e);
+    } else {
+      minutes += curE - curS;
+      curS = iv.s;
+      curE = iv.e;
+    }
+  }
+  minutes += curE - curS;
+  return { minutes, kinds, labels };
 }
 
 /**
@@ -317,13 +344,16 @@ export function scheduledBreakOverlap(
  * beginning exactly at the shift start; the remainder (if any) becomes a partial final slot.
  * Slot boundaries therefore NEVER assume a fixed 10:00 / 9:30 start.
  *
- * Break interaction: slots are never silently removed or shifted to dodge the scheduled
- * lunch / short break. Each slot reports how many of its minutes are scheduled break time,
- * so coverage maths demands output only for `requiredMinutes`. A slot entirely inside a
- * scheduled break (e.g. 13:30–14:30 for a 9:30 start) has `isScheduledBreakOnly = true`
- * and requires no production output.
+ * Break interaction: slots are never silently removed or shifted to dodge scheduled breaks.
+ * Each slot reports how many of its minutes are covered by the configured scheduled breaks
+ * for that day (`scheduledBreaks`, defaulting to the baseline schedule when omitted).
+ * Pass `[]` when zero scheduled breaks are configured so every minute is treated as work time.
  */
-export function generateDaySlots(shiftStart: string, shiftEnd: string): GeneratedSlot[] {
+export function generateDaySlots(
+  shiftStart: string,
+  shiftEnd: string,
+  scheduledBreaks: readonly ScheduledBreakWindow[] = SCHEDULED_BREAKS,
+): GeneratedSlot[] {
   const start = parseTimeToMinutes(shiftStart);
   const end = parseTimeToMinutes(shiftEnd);
   if (end <= start) throw new Error("Shift end must be after shift start.");
@@ -332,7 +362,7 @@ export function generateDaySlots(shiftStart: string, shiftEnd: string): Generate
   for (let s = start; s < end; s += 60) {
     const e = Math.min(s + 60, end);
     const duration = e - s;
-    const overlap = scheduledBreakOverlap(s, e);
+    const overlap = scheduledBreakOverlap(s, e, scheduledBreaks);
     slots.push({
       key: slotKeyFor(s, e),
       startMinutes: s,
@@ -344,6 +374,7 @@ export function generateDaySlots(shiftStart: string, shiftEnd: string): Generate
       requiredMinutes: Math.max(0, duration - overlap.minutes),
       isScheduledBreakOnly: duration > 0 && overlap.minutes >= duration,
       breakKinds: overlap.kinds,
+      breakLabels: overlap.labels,
     });
   }
   return slots;

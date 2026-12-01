@@ -515,18 +515,16 @@ export function PendingActionQueue({
 }
 
 export function ProjectPerformanceCard({
-  title = "Project portfolio & capacity",
+  title = "Project portfolio & staffing",
   description = "Headcount coverage and 14-day output across visible projects",
   projects,
   unallocatedActiveStaff,
-  overAllocatedStaff,
   readOnly = false,
 }: {
   title?: string | undefined;
   description?: string | undefined;
   projects: DashboardProjectItem[];
   unallocatedActiveStaff?: number | undefined;
-  overAllocatedStaff?: number | undefined;
   readOnly?: boolean | undefined;
 }) {
   const visibleProjects = projects.slice(0, 8);
@@ -542,12 +540,7 @@ export function ProjectPerformanceCard({
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {unallocatedActiveStaff != null && (
               <span className="rounded-md border border-border bg-muted/50 px-2.5 py-1 font-mono">
-                Unallocated: <strong>{unallocatedActiveStaff}</strong>
-              </span>
-            )}
-            {overAllocatedStaff != null && overAllocatedStaff > 0 && (
-              <span className="rounded-md border border-warning/30 bg-warning/15 px-2.5 py-1 font-mono text-warning">
-                Over-allocated (&gt;100%): <strong>{overAllocatedStaff}</strong>
+                Unassigned: <strong>{unallocatedActiveStaff}</strong>
               </span>
             )}
             <Button asChild variant="outline" size="sm">

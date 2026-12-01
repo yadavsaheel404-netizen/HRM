@@ -9,7 +9,8 @@ import {
   type CandidateEligibilityStatus,
   type LoadCandidatesInput,
 } from "./project-staffing.server";
-import { evalCanManageProjectSafe } from "./schema-compat.server";
+import { evalCanManageProjectSafe, selectProjectsSafe } from "./schema-compat.server";
+import { isProjectStaffable, isProjectWorkable } from "./projects/project-lifecycle";
 import { todayIso } from "./timezone";
 import {
   evaluateAnnotationContributor,
@@ -38,7 +39,7 @@ async function requireAllocationManage(
 }
 
 const ALLOCATION_SELECT =
-  "id, project_id, user_id, reporting_lead_id, role_in_project, start_date, end_date, hours_per_day, allocation_pct, daily_task_target, quality_target_pct, max_rejection_rate_pct, status, acknowledged_at, acknowledged_by, acknowledgment_note, over_allocation_override, created_at";
+  "id, project_id, user_id, reporting_lead_id, role_in_project, start_date, end_date, hours_per_day, daily_task_target, quality_target_pct, max_rejection_rate_pct, status, acknowledged_at, acknowledged_by, acknowledgment_note, created_at";
 
 export type AllocationDraft = {
   projectId: string;
@@ -48,12 +49,9 @@ export type AllocationDraft = {
   startDate?: string | null;
   endDate?: string | null;
   hoursPerDay?: number;
-  allocationPct?: number;
   dailyTaskTarget?: number | null;
   qualityTargetPct?: number | null;
   maxRejectionRatePct?: number | null;
-  /** Set after the allocator confirms the over-allocation warning. */
-  overAllocationOverride?: boolean;
 };
 
 export type AllocatableEmployee = AllocatableCandidate;
@@ -66,7 +64,6 @@ export type GetAllocatableEmployeesInput = {
   workType?: string;
   role?: string;
   category?: string;
-  capacityFilter?: "all" | "available" | "full";
   assignedFilter?: "all" | "unallocated" | "allocated";
   limit?: number;
   offset?: number;
@@ -104,44 +101,11 @@ export const getAllocatableEmployees = createServerFn({ method: "POST" })
     };
   });
 
-/** Live allocation load for one person, used by the allocate form. */
-export const getAllocationLoad = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
-  .validator((input: { userId: string }) => {
-    if (!input?.userId) throw new Error("A person is required.");
-    return input;
-  })
-  .handler(async ({ data, context }) => {
-    const { data: used, error } = await context.supabase.rpc("allocation_pct_used", {
-      _user_id: data.userId,
-    });
-    if (error) throw error;
-
-    const { data: rows } = await context.supabase
-      .from("project_allocations")
-      .select("id, allocation_pct, status, project_id, projects(code, name)")
-      .eq("user_id", data.userId)
-      .neq("status", "ended");
-
-    return {
-      usedPct: Number(used ?? 0),
-      allocations: (rows ?? []).map((r) => ({
-        id: r.id,
-        pct: Number(r.allocation_pct),
-        status: r.status,
-        projectCode: (r.projects as { code?: string } | null)?.code ?? "",
-        projectName: (r.projects as { name?: string } | null)?.name ?? "",
-      })),
-    };
-  });
-
 export const createAllocation = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: AllocationDraft) => {
     if (!input?.projectId) throw new Error("A project is required.");
     if (!input?.userId) throw new Error("A person is required.");
-    const pct = input.allocationPct ?? 100;
-    if (pct <= 0 || pct > 100) throw new Error("Allocation percentage must be between 1 and 100.");
     const hours = input.hoursPerDay ?? 8;
     if (hours <= 0 || hours > 24) throw new Error("Hours per day must be between 1 and 24.");
     if (input.startDate && input.endDate && input.endDate < input.startDate) {
@@ -151,6 +115,17 @@ export const createAllocation = createServerFn({ method: "POST" })
   })
   .handler(async ({ data, context }) => {
     await requireAllocationManage(context.supabase, context.userId, data.projectId);
+
+    const projRes = await selectProjectsSafe(context.supabase, data.projectId);
+    const targetProject = projRes.rows[0];
+    if (!targetProject || targetProject.deleted_at) {
+      throw new Error("Project not found.");
+    }
+    if (!isProjectStaffable(targetProject)) {
+      throw new Error(
+        `Project "${targetProject.name}" is ${targetProject.status.replace("_", " ")} and cannot accept new team allocations.`,
+      );
+    }
 
     // Protected system-owner accounts are never allocatable.
     const { map: targetMap, protectedIds } = await lookupTargetProfiles([data.userId]);
@@ -169,29 +144,8 @@ export const createAllocation = createServerFn({ method: "POST" })
     const isAnnotationMember = target.work_type === "annotation";
     const applyTargets = isAnnotationProject && isAnnotationMember;
 
-    const pct = data.allocationPct ?? 100;
-    const { data: used, error: loadError } = await context.supabase.rpc("allocation_pct_used", {
-      _user_id: data.userId,
-    });
-    if (loadError) throw loadError;
-
-    const usedPct = Number(used ?? 0);
-    const total = usedPct + pct;
-    if (total > 100 && !data.overAllocationOverride) {
-      const { data: rows } = await context.supabase
-        .from("project_allocations")
-        .select("allocation_pct, projects(code, name)")
-        .eq("user_id", data.userId)
-        .neq("status", "ended");
-      const conflicts = (rows ?? []).map(
-        (r) =>
-          `${(r.projects as { code?: string } | null)?.code ?? "?"} (${Number(r.allocation_pct)}%)`,
-      );
-      throw new Error(
-        `OVER_ALLOCATION::${JSON.stringify({ usedPct, newPct: pct, total, conflicts })}`,
-      );
-    }
-
+    // Compatible with both legacy NOT NULL (before migration) and nullable (after migration) DB schemas:
+    // allocation percentages are never required or enforced; active membership is unrestricted across projects.
     const { data: created, error } = await context.supabase
       .from("project_allocations")
       .insert({
@@ -202,11 +156,9 @@ export const createAllocation = createServerFn({ method: "POST" })
         start_date: data.startDate || todayIso(),
         end_date: data.endDate || null,
         hours_per_day: data.hoursPerDay ?? 8,
-        allocation_pct: pct,
         daily_task_target: applyTargets ? data.dailyTaskTarget ?? null : null,
         quality_target_pct: applyTargets ? data.qualityTargetPct ?? null : null,
         max_rejection_rate_pct: applyTargets ? data.maxRejectionRatePct ?? null : null,
-        over_allocation_override: total > 100,
         allocated_by: context.userId,
       })
       .select(ALLOCATION_SELECT)
@@ -225,9 +177,6 @@ export const createAllocation = createServerFn({ method: "POST" })
       detail: {
         project_id: data.projectId,
         user_id: data.userId,
-        allocation_pct: pct,
-        total_after: total,
-        over_allocated: total > 100,
       },
     });
 
@@ -246,7 +195,7 @@ export const createAllocation = createServerFn({ method: "POST" })
           actorId: context.userId,
           type: "allocation.assigned",
           title: `Assigned to ${projLabel}`,
-          body: `Open My Assignments to acknowledge this allocation (${pct}%).`,
+          body: "Open My Assignments to review and acknowledge this assignment.",
           entityType: "project_allocation",
           entityId: created.id,
           actionLabel: "View Assignment",
@@ -258,7 +207,7 @@ export const createAllocation = createServerFn({ method: "POST" })
       }
     }
 
-    return { allocation: created, totalPct: total, overAllocated: total > 100 };
+    return { allocation: created };
   });
 
 export const updateAllocation = createServerFn({ method: "POST" })
@@ -271,15 +220,11 @@ export const updateAllocation = createServerFn({ method: "POST" })
       startDate?: string | null;
       endDate?: string | null;
       hoursPerDay?: number;
-      allocationPct?: number;
       dailyTaskTarget?: number | null;
       qualityTargetPct?: number | null;
       maxRejectionRatePct?: number | null;
-      overAllocationOverride?: boolean;
     }) => {
       if (!input?.id) throw new Error("An allocation ID is required.");
-      const pct = input.allocationPct ?? 100;
-      if (pct <= 0 || pct > 100) throw new Error("Allocation percentage must be between 1 and 100.");
       const hours = input.hoursPerDay ?? 8;
       if (hours <= 0 || hours > 24) throw new Error("Hours per day must be between 1 and 24.");
       if (input.startDate && input.endDate && input.endDate < input.startDate) {
@@ -291,7 +236,7 @@ export const updateAllocation = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { data: existing, error: findErr } = await context.supabase
       .from("project_allocations")
-      .select("id, project_id, user_id, allocation_pct, status")
+      .select("id, project_id, user_id, status")
       .eq("id", data.id)
       .maybeSingle();
     if (findErr) throw findErr;
@@ -299,17 +244,12 @@ export const updateAllocation = createServerFn({ method: "POST" })
 
     await requireAllocationManage(context.supabase, context.userId, existing.project_id);
 
-    const pct = data.allocationPct ?? Number(existing.allocation_pct);
-    const { data: used, error: loadError } = await context.supabase.rpc("allocation_pct_used", {
-      _user_id: existing.user_id,
-    });
-    if (loadError) throw loadError;
-
-    const usedWithoutCurrent = Math.max(0, Number(used ?? 0) - Number(existing.allocation_pct));
-    const total = usedWithoutCurrent + pct;
-    if (total > 100 && !data.overAllocationOverride) {
+    const projRes = await selectProjectsSafe(context.supabase, existing.project_id);
+    const parentProject = projRes.rows[0];
+    if (!parentProject || parentProject.deleted_at) throw new Error("Project not found.");
+    if (!isProjectStaffable(parentProject)) {
       throw new Error(
-        `OVER_ALLOCATION::${JSON.stringify({ usedPct: usedWithoutCurrent, newPct: pct, total, conflicts: [] })}`,
+        `Cannot modify allocations on a ${parentProject.status.replace("_", " ")} project.`,
       );
     }
 
@@ -329,11 +269,9 @@ export const updateAllocation = createServerFn({ method: "POST" })
         start_date: data.startDate || todayIso(),
         end_date: data.endDate || null,
         hours_per_day: data.hoursPerDay ?? 8,
-        allocation_pct: pct,
         daily_task_target: applyTargets ? data.dailyTaskTarget ?? null : null,
         quality_target_pct: applyTargets ? data.qualityTargetPct ?? null : null,
         max_rejection_rate_pct: applyTargets ? data.maxRejectionRatePct ?? null : null,
-        over_allocation_override: total > 100,
       })
       .eq("id", data.id)
       .select(ALLOCATION_SELECT)
@@ -346,7 +284,7 @@ export const updateAllocation = createServerFn({ method: "POST" })
       action: "allocation.updated",
       entityType: "project_allocation",
       entityId: data.id,
-      detail: { project_id: existing.project_id, user_id: existing.user_id, allocation_pct: pct },
+      detail: { project_id: existing.project_id, user_id: existing.user_id },
     });
 
     return { allocation: updated };
@@ -361,14 +299,12 @@ export const bulkCreateAllocations = createServerFn({ method: "POST" })
         userId: string;
         roleInProject?: string | null;
         reportingLeadId?: string | null;
-        allocationPct?: number;
         hoursPerDay?: number;
         startDate?: string | null;
         endDate?: string | null;
         dailyTaskTarget?: number | null;
         qualityTargetPct?: number | null;
         maxRejectionRatePct?: number | null;
-        overAllocationOverride?: boolean;
       }>;
     }) => {
       if (!input?.projectId) throw new Error("A project ID is required.");
@@ -381,12 +317,14 @@ export const bulkCreateAllocations = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     await requireAllocationManage(context.supabase, context.userId, data.projectId);
 
-    const { data: project } = await context.supabase
-      .from("projects")
-      .select("id, status, work_type")
-      .eq("id", data.projectId)
-      .single();
-    if (!project) throw new Error("Project not found.");
+    const projRes = await selectProjectsSafe(context.supabase, data.projectId);
+    const project = projRes.rows[0];
+    if (!project || project.deleted_at) throw new Error("Project not found.");
+    if (!isProjectStaffable(project)) {
+      throw new Error(
+        `Project "${project.name}" is ${project.status.replace("_", " ")} and cannot accept new team allocations.`,
+      );
+    }
 
     // Load active allocations for duplicate check
     const { data: existingAllocs } = await context.supabase
@@ -396,7 +334,6 @@ export const bulkCreateAllocations = createServerFn({ method: "POST" })
       .neq("status", "ended");
     const existingUserIds = new Set((existingAllocs ?? []).map((a) => a.user_id));
 
-    // Load target profiles and project work type via server helper (bypassing manager RLS)
     const userIds = [...new Set(data.allocations.map((a) => a.userId).filter(Boolean))];
     const [{ map: profileMap, protectedIds }, projectTypes] = await Promise.all([
       lookupTargetProfiles(userIds),
@@ -426,10 +363,11 @@ export const bulkCreateAllocations = createServerFn({ method: "POST" })
       seenBatch.add(item.userId);
 
       if (protectedIds.has(item.userId)) {
+        // Non-revealing generic error so account IDs cannot be probed
         results.push({
           userId: item.userId,
           status: "failed",
-          error: "Protected account cannot be allocated",
+          error: "Employee is not active or not found",
         });
         continue;
       }
@@ -452,7 +390,6 @@ export const bulkCreateAllocations = createServerFn({ method: "POST" })
         continue;
       }
 
-      const pct = Math.min(100, Math.max(1, Number(item.allocationPct) || 100));
       const hours = Math.min(24, Math.max(1, Number(item.hoursPerDay) || 8));
       const isAnnotationMember = prof.work_type === "annotation";
       const applyTargets = isAnnotationProject && isAnnotationMember;
@@ -465,11 +402,9 @@ export const bulkCreateAllocations = createServerFn({ method: "POST" })
         start_date: item.startDate || todayIso(),
         end_date: item.endDate || null,
         hours_per_day: hours,
-        allocation_pct: pct,
         daily_task_target: applyTargets && item.dailyTaskTarget != null ? Number(item.dailyTaskTarget) : null,
         quality_target_pct: applyTargets && item.qualityTargetPct != null ? Number(item.qualityTargetPct) : null,
         max_rejection_rate_pct: applyTargets && item.maxRejectionRatePct != null ? Number(item.maxRejectionRatePct) : null,
-        over_allocation_override: item.overAllocationOverride ?? false,
         allocated_by: context.userId,
       });
     }
@@ -539,7 +474,7 @@ export const endAllocation = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-/** Everything the signed-in person is assigned to, with the project terms. */
+/** Everything the signed-in person is actively assigned to on active projects. */
 export const listMyAllocations = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
@@ -552,12 +487,15 @@ export const listMyAllocations = createServerFn({ method: "GET" })
       .neq("status", "ended")
       .order("created_at", { ascending: false });
     if (error) throw error;
-    return data ?? [];
+    return (data ?? []).filter((a) => {
+      const p = a.projects as { status?: string | null; deleted_at?: string | null } | null;
+      return Boolean(p && p.status !== "completed" && p.status !== "archived" && !p.deleted_at);
+    });
   });
 
 /**
  * The acknowledgment. Only ever writes the caller's own row — and the
- * database trigger rejects it too if the row is not theirs.
+ * database trigger rejects it too if the row is not theirs or the project is closed.
  */
 export const acknowledgeAllocation = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -578,6 +516,12 @@ export const acknowledgeAllocation = createServerFn({ method: "POST" })
       throw new Error("Only the assigned person can acknowledge this allocation.");
     }
     if (existing.acknowledged_at) return { alreadyAcknowledged: true, allocation: existing };
+
+    const projRes = await selectProjectsSafe(context.supabase, existing.project_id);
+    const parentProject = projRes.rows[0];
+    if (!parentProject || !isProjectWorkable(parentProject)) {
+      throw new Error("This project is no longer active, so its assignment cannot be acknowledged.");
+    }
 
     const { data: updated, error } = await context.supabase
       .from("project_allocations")

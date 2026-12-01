@@ -103,12 +103,14 @@ export async function loadProjectWorkTypes(
 }
 
 /**
- * IDs of protected (super_admin) accounts that the caller can currently see.
- * After the migration, RLS already hides them from non-Super-Admins; before it,
- * HR/Admin can still read them, so this filter is the server-side guarantee.
+ * Authoritative IDs of protected (`super_admin`) accounts.
+ * Always resolves via `supabaseAdmin` so non-Super-Admin callers do NOT receive
+ * an empty set under caller-scoped RLS and accidentally skip privacy filtering
+ * on admin-backed queries or secondary tables.
  */
-export async function loadProtectedAccountIds(supabase: Client): Promise<Set<string>> {
-  const { data, error } = await supabase
+export async function loadProtectedAccountIds(_supabase?: Client): Promise<Set<string>> {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const { data, error } = await supabaseAdmin
     .from("user_roles")
     .select("user_id")
     .eq("role", "super_admin");
@@ -116,7 +118,7 @@ export async function loadProtectedAccountIds(supabase: Client): Promise<Set<str
   return new Set((data ?? []).map((r) => r.user_id));
 }
 
-/** Is a specific account protected? Uses the definer RPC when present. */
+/** Is a specific account protected? Uses `supabaseAdmin` / definer check reliably for any caller. */
 export async function isProtectedAccountId(supabase: Client, userId: string): Promise<boolean> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const rpc = await (supabase.rpc as any)("is_protected_account", { _user_id: userId });
@@ -124,6 +126,20 @@ export async function isProtectedAccountId(supabase: Client, userId: string): Pr
   if (!isMissingSchemaResourceError(rpc.error)) throw rpc.error;
   const ids = await loadProtectedAccountIds(supabase);
   return ids.has(userId);
+}
+
+/** Redacts Super Admin `actor_id` / `actor_email` in audit entries for non-Super-Admin viewers. */
+export function maskProtectedAuditActor<
+  T extends { actor_id?: string | null; actor_email?: string | null },
+>(row: T, protectedIds: ReadonlySet<string>, viewerIsSuperAdmin: boolean): T {
+  if (viewerIsSuperAdmin || !row.actor_id || !protectedIds.has(row.actor_id)) {
+    return row;
+  }
+  return {
+    ...row,
+    actor_id: null,
+    actor_email: "System Administrator",
+  };
 }
 
 export type AnnotationContext = {

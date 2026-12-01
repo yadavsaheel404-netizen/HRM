@@ -8,6 +8,7 @@ import { writeAudit } from "./audit.server";
 import type { RelievingCase, RelievingLetterData, RelievingStatus } from "./relieving/types";
 import { generateRelievingLetterPdf } from "./relieving/pdf-generator.server";
 import { createHostingerSmtpTransport, validateRecipientEmail } from "./recruitment/email-transport.server";
+import { loadProtectedAccountIds } from "./work-type.server";
 
 // Dynamic table helper to keep queries type-safe without depending on generated Supabase schema
 function fromRelievingCases(supabase: any) {
@@ -96,7 +97,16 @@ export const listRelievingCases = createServerFn({ method: "POST" })
     const { data: rows, error } = await query;
     if (error) rethrowDbError("Listing relieving cases failed", error);
 
-    const allCases: RelievingCase[] = (rows || []).map(mapDbRowToRelievingCase);
+    const protectedIds = await loadProtectedAccountIds(context.supabase);
+    const isSuperAdmin = actor.roles.includes("super_admin");
+    const visibleRows = (rows || []).filter(
+      (r: any) =>
+        isSuperAdmin ||
+        r.user_id === context.userId ||
+        !protectedIds.has(r.user_id),
+    );
+
+    const allCases: RelievingCase[] = visibleRows.map(mapDbRowToRelievingCase);
 
     // Filter by tab
     let filteredCases = allCases;
@@ -240,7 +250,15 @@ export const getRelievingCase = createServerFn({ method: "POST" })
       .maybeSingle();
 
     if (error) rethrowDbError("Fetching relieving case failed", error);
-    if (!row) throw new Error("Relieving case not found.");
+    const protectedIds = await loadProtectedAccountIds(context.supabase);
+    if (
+      !row ||
+      (!actor.roles.includes("super_admin") &&
+        row.user_id !== context.userId &&
+        protectedIds.has(row.user_id))
+    ) {
+      throw new Error("Relieving case not found.");
+    }
 
     if (!hasOrgAccess && row.user_id !== context.userId) {
       throw new Error("Forbidden: You do not have access to this relieving record.");
@@ -304,13 +322,10 @@ export const saveRelievingCase = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     await requirePermission(context.supabase, context.userId, "relieving:manage:all");
 
-    // Guardrail: Never relieve Super Admin
-    const { data: targetRoles } = await context.supabase
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", data.userId);
-    if ((targetRoles || []).some((r) => r.role === "super_admin")) {
-      throw new Error("Security Violation: Super Admin accounts cannot be relieved.");
+    // Guardrail: Never relieve Super Admin (use admin lookup so RLS cannot hide target role)
+    const { isProtectedAccountId } = await import("./work-type.server");
+    if (await isProtectedAccountId(context.supabase, data.userId)) {
+      throw new Error("Employee account not found.");
     }
 
     // Guardrail: Never relieve self
@@ -608,6 +623,14 @@ export const previewRelievingLetter = createServerFn({ method: "POST" })
         .eq("id", data.caseId)
         .single();
       if (error) rethrowDbError("Fetching case for preview failed", error);
+      const protectedIds = await loadProtectedAccountIds(context.supabase);
+      if (
+        !actor.roles.includes("super_admin") &&
+        row.user_id !== context.userId &&
+        protectedIds.has(row.user_id)
+      ) {
+        throw new Error("Relieving case not found.");
+      }
       if (
         !hasOrgAccess &&
         (row.user_id !== context.userId || !["approved", "relieved"].includes(row.status))

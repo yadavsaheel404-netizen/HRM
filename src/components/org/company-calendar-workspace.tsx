@@ -32,6 +32,7 @@ import {
 import { WORK_TYPE_LABELS } from "@/lib/work-type";
 import { todayIso } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
+import { BreakSchedulePanel } from "@/components/org/break-schedule-panel";
 import { WorkingHoursPanel } from "@/components/org/working-hours-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -327,6 +328,8 @@ export function CompanyCalendarWorkspace({
         ) : null}
 
         <WorkingHoursPanel />
+
+        <BreakSchedulePanel />
 
         {/* Toolbar: Month navigation, Today shortcut, Scope Filters */}
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">

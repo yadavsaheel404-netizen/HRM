@@ -195,7 +195,7 @@ export async function buildProjectReport(
   let allocationQuery = supabase
     .from("project_allocations")
     .select(
-      "user_id, role_in_project, allocation_pct, hours_per_day, daily_task_target, start_date, end_date, project_id, projects(id, code, name, client_name, daily_task_target, quality_target_pct)",
+      "user_id, role_in_project, hours_per_day, daily_task_target, start_date, end_date, project_id, projects(id, code, name, client_name, daily_task_target, quality_target_pct)",
     )
     .neq("status", "ended");
   if (filter.projectIds?.length) allocationQuery = allocationQuery.in("project_id", filter.projectIds);
@@ -275,7 +275,6 @@ export async function buildProjectReport(
         "Project Name": project?.name ?? "",
         Client: project?.client_name ?? "",
         "Role On Project": allocation.role_in_project ?? "",
-        "Allocation %": allocation.allocation_pct ?? "",
         "Allocated Hours/Day": allocation.hours_per_day ?? "",
         ...dayRow,
         "Tasks Assigned": assigned,

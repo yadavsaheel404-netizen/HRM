@@ -194,6 +194,7 @@ function TeamAttendanceMonitoringPage() {
       if (workTypeFilter !== "all" && row.workType !== workTypeFilter) return false;
 
       // Break status filter
+      if (breakFilter === "active" && !row.hasActiveBreak) return false;
       if (breakFilter === "lunch" && row.breakStatus !== "on_lunch") return false;
       if (breakFilter === "short" && row.breakStatus !== "on_short_break") return false;
       if (breakFilter === "late_return" && row.breakStatus !== "late_return") return false;
@@ -598,8 +599,9 @@ function TeamAttendanceMonitoringPage() {
                   onChange={(e) => setBreakFilter(e.target.value)}
                 >
                   <option value="all">All Break Statuses</option>
-                  <option value="lunch">On Lunch Break</option>
-                  <option value="short">On Short Break</option>
+                  <option value="active">Currently On Break</option>
+                  <option value="lunch">On Lunch / Meal Break</option>
+                  <option value="short">On Short / Scheduled Break</option>
                   <option value="late_return">Late Returns</option>
                   <option value="overdue">Overdue Breaks</option>
                 </select>

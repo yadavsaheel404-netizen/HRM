@@ -181,7 +181,6 @@ function MyDayPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [workMode, setWorkMode] = useState<WorkModeValue>("wfo");
   const [lateReason, setLateReason] = useState("");
-  const [breakCategory, setBreakCategory] = useState<BreakCategoryValue>("short_break");
   const [entryForm, setEntryForm] = useState(() => ({
     allocationId: "",
     slotType: "flexible" as TaskSlotTypeValue,
@@ -249,8 +248,18 @@ function MyDayPage() {
   const metrics = day.metrics;
   const achievement = day.achievement;
   const checkedIn = Boolean(day.day?.check_in_at);
-  // Hourly slots derive from the EFFECTIVE shift for this work date (never a hardcoded start).
-  const daySlots = buildDaySlotsForShift(day.shift.shiftStart, day.shift.shiftEnd);
+  // Hourly slots derive from the EFFECTIVE shift + EFFECTIVE scheduled breaks for this work date.
+  const scheduledBreaks = (day as any).scheduledBreaks ?? [];
+  const daySlots = buildDaySlotsForShift(
+    day.shift.shiftStart,
+    day.shift.shiftEnd,
+    scheduledBreaks.map((b: any) => ({
+      kind: b.category,
+      label: b.name,
+      startMinutes: b.startMinutes,
+      endMinutes: b.endMinutes,
+    })),
+  );
   const visibleSlots = getVisibleDaySlots(day.entries, daySlots);
   const checkedOut = Boolean(day.day?.check_out_at);
   const allocations = day.allocations;
@@ -1040,6 +1049,7 @@ function MyDayPage() {
         <BreakTracker
           breaks={day.breaks as any}
           breakRequests={(day as any).breakRequests ?? []}
+          scheduledBreaks={(day as any).scheduledBreaks ?? []}
           checkedIn={checkedIn}
           checkedOut={checkedOut}
           workDate={day.workDate}

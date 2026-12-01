@@ -1,18 +1,12 @@
 import { useState, useMemo } from "react";
 import {
   Search,
-  AlertTriangle,
   UserCheck,
   Building,
-  Briefcase,
-  Layers,
-  Sparkles,
   Info,
-  Calendar,
   Check,
   ChevronLeft,
   ChevronRight,
-  ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -55,27 +49,18 @@ export function SingleAllocationForm({
   const [workTypeFilter, setWorkTypeFilter] = useState("all");
   const [roleFilter, setRoleFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("all");
-  const [capacityFilter, setCapacityFilter] = useState("all");
   const [assignmentFilter, setAssignmentFilter] = useState("all");
   const [page, setPage] = useState(1);
   const pageSize = 8;
 
   const [roleInProject, setRoleInProject] = useState("General Project Member");
   const [reportingLeadId, setReportingLeadId] = useState("");
-  const [allocationPct, setAllocationPct] = useState(100);
   const [hoursPerDay, setHoursPerDay] = useState(8);
   const [startDate, setStartDate] = useState(todayIso());
   const [endDate, setEndDate] = useState("");
   const [dailyTaskTarget, setDailyTaskTarget] = useState("");
   const [qualityTargetPct, setQualityTargetPct] = useState("95");
   const [maxRejectionRatePct, setMaxRejectionRatePct] = useState("5");
-
-  const [warning, setWarning] = useState<{
-    usedPct: number;
-    newPct: number;
-    total: number;
-    conflicts: string[];
-  } | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Departments list for filter
@@ -104,14 +89,11 @@ export function SingleAllocationForm({
       if (workTypeFilter !== "all" && e.workType !== workTypeFilter) return false;
       if (roleFilter !== "all" && !e.roles.includes(roleFilter)) return false;
       if (categoryFilter !== "all" && e.category !== categoryFilter) return false;
-      if (capacityFilter === "available" && e.usedPct >= 100) return false;
-      if (capacityFilter === "unallocated" && e.usedPct > 0) return false;
-      if (capacityFilter === "full" && e.usedPct < 100) return false;
       if (assignmentFilter === "unallocated" && e.isAllocatedToProject) return false;
       if (assignmentFilter === "allocated" && !e.isAllocatedToProject) return false;
       return true;
     });
-  }, [employees, search, deptFilter, workTypeFilter, roleFilter, categoryFilter, capacityFilter, assignmentFilter]);
+  }, [employees, search, deptFilter, workTypeFilter, roleFilter, categoryFilter, assignmentFilter]);
 
   // Pagination slice
   const totalPages = Math.max(1, Math.ceil(filteredEmployees.length / pageSize));
@@ -142,7 +124,6 @@ export function SingleAllocationForm({
     }
 
     setSelectedUserId(userId);
-    setWarning(null);
 
     // Suggest appropriate default role based on work type
     if (emp.workType === "annotation" && projectWorkType === "annotation") {
@@ -157,14 +138,14 @@ export function SingleAllocationForm({
     setHoursPerDay(emp.availableHoursPerDay || 8);
   };
 
-  const handleSubmit = async (override = false) => {
+  const handleSubmit = async () => {
     if (!selectedUserId) {
       toast.error("Please choose an employee to allocate.");
       return;
     }
     setBusy(true);
     try {
-      const res = await createAllocation({
+      await createAllocation({
         data: {
           projectId,
           userId: selectedUserId,
@@ -173,35 +154,18 @@ export function SingleAllocationForm({
           startDate: startDate || todayIso(),
           endDate: endDate || null,
           hoursPerDay,
-          allocationPct,
           dailyTaskTarget: isSelectedAnnotationEligible && dailyTaskTarget ? Number(dailyTaskTarget) : null,
           qualityTargetPct: isSelectedAnnotationEligible && qualityTargetPct ? Number(qualityTargetPct) : null,
           maxRejectionRatePct: isSelectedAnnotationEligible && maxRejectionRatePct ? Number(maxRejectionRatePct) : null,
-          overAllocationOverride: override,
         },
       });
 
-      toast.success(
-        res.overAllocated
-          ? `Allocated at ${res.totalPct}% total capacity (over-allocated). Waiting for acknowledgment.`
-          : "Employee successfully allocated! Waiting for their acknowledgment.",
-      );
+      toast.success("Employee successfully allocated! Waiting for their acknowledgment.");
 
       setSelectedUserId("");
-      setWarning(null);
       await onSuccess();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to create allocation.";
-      if (msg.includes("OVER_ALLOCATION::")) {
-        try {
-          const parsed = JSON.parse(msg.slice(msg.indexOf("OVER_ALLOCATION::") + "OVER_ALLOCATION::".length));
-          setWarning(parsed);
-          return;
-        } catch {
-          // fallback
-        }
-      }
-      toast.error(msg);
+      toast.error(err instanceof Error ? err.message : "Failed to create allocation.");
     } finally {
       setBusy(false);
     }
@@ -229,16 +193,9 @@ export function SingleAllocationForm({
         </Badge>
       );
     }
-    if (emp.usedPct >= 100) {
-      return (
-        <Badge variant="warning" className="text-[10px] py-0 h-4 bg-amber-500/20 text-amber-800 dark:text-amber-200">
-          Capacity Full ({emp.usedPct}%)
-        </Badge>
-      );
-    }
     return (
       <Badge variant="success" className="text-[10px] py-0 h-4">
-        Available ({100 - emp.usedPct}% free)
+        Eligible
       </Badge>
     );
   };
@@ -246,7 +203,7 @@ export function SingleAllocationForm({
   return (
     <div className="space-y-5">
       {/* Search & Filter Bar */}
-      <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
+      <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5">
         <div className="relative lg:col-span-2">
           <Search className="absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
           <Input
@@ -298,24 +255,6 @@ export function SingleAllocationForm({
             <SelectItem value="hr">Human Resources</SelectItem>
             <SelectItem value="training">Training</SelectItem>
             <SelectItem value="other">Other / General</SelectItem>
-          </SelectContent>
-        </Select>
-
-        <Select
-          value={capacityFilter}
-          onValueChange={(v) => {
-            setCapacityFilter(v);
-            setPage(1);
-          }}
-        >
-          <SelectTrigger className="h-8 text-xs">
-            <SelectValue placeholder="Capacity" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All Capacities</SelectItem>
-            <SelectItem value="available">Has Free Capacity (&lt;100%)</SelectItem>
-            <SelectItem value="unallocated">Unallocated (0%)</SelectItem>
-            <SelectItem value="full">Capacity Full (100%+)</SelectItem>
           </SelectContent>
         </Select>
 
@@ -423,11 +362,14 @@ export function SingleAllocationForm({
                   </div>
 
                   <div className="flex items-center gap-2 text-right">
-                    <div className="text-[11px]">
-                      <span className="text-muted-foreground">Load: </span>
-                      <span className={`font-semibold ${emp.usedPct >= 100 ? "text-amber-600 dark:text-amber-400" : "text-foreground"}`}>
-                        {emp.usedPct}%
-                      </span>
+                    <div className="text-[11px] text-muted-foreground">
+                      {emp.activeProjectCount > 0 ? (
+                        <span>
+                          {emp.activeProjectCount} active project{emp.activeProjectCount === 1 ? "" : "s"}
+                        </span>
+                      ) : (
+                        <span>No active projects</span>
+                      )}
                     </div>
                     {isSelected ? (
                       <div className="size-5 rounded-full bg-primary text-primary-foreground flex items-center justify-center">
@@ -459,8 +401,8 @@ export function SingleAllocationForm({
                 </Badge>
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">
-                Home Dept: <strong>{selectedEmployee.departmentName}</strong> · Current Capacity:{" "}
-                <strong>{selectedEmployee.usedPct}%</strong>
+                Home Dept: <strong>{selectedEmployee.departmentName}</strong> · Active Projects:{" "}
+                <strong>{selectedEmployee.activeProjectCount}</strong>
               </p>
             </div>
 
@@ -500,18 +442,6 @@ export function SingleAllocationForm({
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-
-            <div className="space-y-1">
-              <Label className="text-xs">Allocation Percentage</Label>
-              <Input
-                type="number"
-                min={1}
-                max={100}
-                value={allocationPct}
-                onChange={(e) => setAllocationPct(Number(e.target.value) || 100)}
-                className="h-8 text-xs"
-              />
             </div>
 
             <div className="space-y-1">
@@ -583,61 +513,25 @@ export function SingleAllocationForm({
             </div>
           ) : null}
 
-          {/* Over-allocation warning box */}
-          {warning ? (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-xs">
-              <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-200">
-                <AlertTriangle className="size-4" />
-                Over-Allocation Warning
-              </div>
-              <p className="text-amber-800 dark:text-amber-300">
-                This employee is currently at <strong>{warning.usedPct}%</strong> capacity across other projects.
-                Adding <strong>{warning.newPct}%</strong> brings total utilization to <strong>{warning.total}%</strong>.
-              </p>
-              {warning.conflicts.length > 0 ? (
-                <p className="text-muted-foreground">Current allocations: {warning.conflicts.join(", ")}</p>
-              ) : null}
-              <div className="flex items-center gap-2 pt-1">
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  onClick={() => handleSubmit(true)}
-                  disabled={busy}
-                  className="h-7 text-xs"
-                >
-                  Confirm &amp; Override Over-Allocation
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setWarning(null)}
-                  className="h-7 text-xs"
-                >
-                  Cancel
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex justify-end gap-2 pt-2">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => setSelectedUserId("")}
-                disabled={busy}
-              >
-                Cancel
-              </Button>
-              <Button
-                size="sm"
-                onClick={() => handleSubmit(false)}
-                disabled={busy}
-                className="gap-1.5"
-              >
-                <UserCheck className="size-3.5" />
-                {busy ? "Allocating..." : "Allocate Person"}
-              </Button>
-            </div>
-          )}
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setSelectedUserId("")}
+              disabled={busy}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              onClick={handleSubmit}
+              disabled={busy}
+              className="gap-1.5"
+            >
+              <UserCheck className="size-3.5" />
+              {busy ? "Allocating..." : "Allocate Person"}
+            </Button>
+          </div>
         </div>
       ) : null}
     </div>

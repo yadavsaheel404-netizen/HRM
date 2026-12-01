@@ -116,7 +116,7 @@ export const getMyUnifiedProfile = createServerFn({ method: "GET" })
       supabase
         .from("project_allocations")
         .select(
-          "id, project_id, role_in_project, start_date, end_date, hours_per_day, allocation_pct, daily_task_target, status, acknowledged_at, projects(id, code, name, work_mode, task_unit, status)",
+          "id, project_id, role_in_project, start_date, end_date, hours_per_day, daily_task_target, status, acknowledged_at, projects(id, code, name, work_mode, task_unit, status)",
         )
         .eq("user_id", userId)
         .neq("status", "ended")
@@ -411,7 +411,7 @@ export const getWorkforceMember = createServerFn({ method: "GET" })
       context.supabase
         .from("project_allocations")
         .select(
-          "id, project_id, role_in_project, start_date, end_date, hours_per_day, allocation_pct, daily_task_target, status, acknowledged_at, projects(id, code, name, work_mode, task_unit, status)",
+          "id, project_id, role_in_project, start_date, end_date, hours_per_day, daily_task_target, status, acknowledged_at, projects(id, code, name, work_mode, task_unit, status)",
         )
         .eq("user_id", data.id)
         .neq("status", "ended")
@@ -673,32 +673,36 @@ export const submitProfileForVerification = createServerFn({ method: "POST" })
     });
 
     try {
-      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { notify } = await import("./daily-queries.server");
-      const { data: hrRoles } = await supabaseAdmin
-        .from("user_roles")
-        .select("user_id")
-        .eq("role", "hr");
-      const recipients = Array.from(
-        new Set((hrRoles ?? []).map((r) => r.user_id).filter((id) => id && id !== userId)),
-      );
-      await Promise.all(
-        recipients.map((hrId) =>
-          notify(supabaseAdmin, {
-            userId: hrId,
-            actorId: userId,
-            type: "profile.submitted",
-            title: `${profile.full_name?.trim() || "An employee"} submitted profile for verification`,
-            body: "Open Verification & Documents to review and activate this profile.",
-            entityType: "profile",
-            entityId: userId,
-            section: "verification",
-            actionLabel: "Review Profile",
-            actionUrl: `/workforce/${userId}?section=verification`,
-            metadata: { employeeId: userId },
-          }),
-        ),
-      );
+      const { loadProtectedAccountIds } = await import("./work-type.server");
+      const protectedIds = await loadProtectedAccountIds(supabase);
+      if (!protectedIds.has(userId)) {
+        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+        const { notify } = await import("./daily-queries.server");
+        const { data: hrRoles } = await supabaseAdmin
+          .from("user_roles")
+          .select("user_id")
+          .eq("role", "hr");
+        const recipients = Array.from(
+          new Set((hrRoles ?? []).map((r) => r.user_id).filter((id) => id && id !== userId)),
+        );
+        await Promise.all(
+          recipients.map((hrId) =>
+            notify(supabaseAdmin, {
+              userId: hrId,
+              actorId: userId,
+              type: "profile.submitted",
+              title: `${profile.full_name?.trim() || "An employee"} submitted profile for verification`,
+              body: "Open Verification & Documents to review and activate this profile.",
+              entityType: "profile",
+              entityId: userId,
+              section: "verification",
+              actionLabel: "Review Profile",
+              actionUrl: `/workforce/${userId}?section=verification`,
+              metadata: { employeeId: userId },
+            }),
+          ),
+        );
+      }
     } catch {
       // Non-fatal
     }
@@ -1279,6 +1283,9 @@ export const deactivateEmployee = createServerFn({ method: "POST" })
     ]);
 
     if (isProtected) {
+      if (!actor.roles.includes("super_admin")) {
+        throw new Error("Employee profile could not be found.");
+      }
       throw new Error("Protected system-owner accounts cannot be deactivated through the workforce UI.");
     }
 
@@ -1422,6 +1429,10 @@ export const checkEmployeeDeletionEligibility = createServerFn({ method: "GET" }
 
     const isProtected = await isProtectedAccountId(supabase, data.userId);
     if (isProtected) {
+      const actor = await loadActor(supabase, userId);
+      if (!actor.roles.includes("super_admin")) {
+        throw new Error("Employee profile could not be found.");
+      }
       return {
         canDelete: false,
         blockReason: "Protected system-owner accounts can never be deleted from the workforce UI.",
@@ -1484,7 +1495,7 @@ export const checkEmployeeDeletionEligibility = createServerFn({ method: "GET" }
       supabase
         .from("projects")
         .select("id", { count: "exact", head: true })
-        .or(`responsible_manager_id.eq.${data.userId},project_lead_id.eq.${data.userId}`),
+        .or(`project_manager_id.eq.${data.userId},project_lead_id.eq.${data.userId}`),
     ]);
 
     if (!targetProfile) {

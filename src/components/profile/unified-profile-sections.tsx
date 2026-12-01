@@ -67,7 +67,6 @@ export type UnifiedAllocationItem = {
   start_date: string;
   end_date: string | null;
   hours_per_day: number | null;
-  allocation_pct: number;
   daily_task_target: number | null;
   status: string;
   acknowledged_at: string | null;
@@ -1032,7 +1031,7 @@ export function WorkAssignmentsSection({
               <Briefcase className="size-4 text-primary" aria-hidden="true" /> 4. Work Assignments
             </CardTitle>
             <CardDescription>
-              Active project allocations, capacity percentages, and daily output targets.
+              Active project assignments, scheduled hours, and daily output targets.
             </CardDescription>
           </div>
           {isSelf && !isExecutiveGovernance && (
@@ -1082,9 +1081,6 @@ export function WorkAssignmentsSection({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="outline" className="font-mono text-xs">
-                      {a.allocation_pct}%
-                    </Badge>
                     <Badge variant={a.acknowledged_at ? "success" : "warning"}>
                       {a.acknowledged_at ? "Acknowledged" : "Pending Ack"}
                     </Badge>

@@ -21,7 +21,10 @@ import { evalCanReviewOrEscalateSafe, resolveSupervisorScope } from "./schema-co
 import { ROLE_LABELS, resolvePrimaryRole, type AppRole } from "./permissions";
 import { excludeProtectedAccounts } from "./work-type";
 
-async function loadPrimaryRoleLabels(userIds: readonly (string | null | undefined)[]): Promise<Map<string, string>> {
+async function loadPrimaryRoleLabels(
+  userIds: readonly (string | null | undefined)[],
+  viewerIsSuperAdmin = false,
+): Promise<Map<string, string>> {
   const clean = [...new Set(userIds.filter((id): id is string => Boolean(id)))];
   const map = new Map<string, string>();
   if (clean.length === 0) return map;
@@ -37,6 +40,10 @@ async function loadPrimaryRoleLabels(userIds: readonly (string | null | undefine
     grouped.set(row.user_id, list);
   }
   for (const [uid, roles] of grouped.entries()) {
+    if (!viewerIsSuperAdmin && roles.includes("super_admin")) {
+      map.set(uid, "System Administrator");
+      continue;
+    }
     const primary = resolvePrimaryRole(roles);
     map.set(uid, ROLE_LABELS[primary] ?? primary);
   }
@@ -55,15 +62,20 @@ async function resolveRequestLead(
 ): Promise<string | null> {
   const { data: allocations } = await supabase
     .from("project_allocations")
-    .select("reporting_lead_id, projects(project_lead_id)")
+    .select("reporting_lead_id, projects(project_lead_id, status)")
     .eq("user_id", userId)
     .eq("status", "active")
     .not("acknowledged_at", "is", null);
 
-  for (const allocation of allocations ?? []) {
+  const activeAllocs = (allocations ?? []).filter((a) => {
+    const p = a.projects as { status?: string | null; deleted_at?: string | null } | null;
+    return p?.status === "active" && !p?.deleted_at;
+  });
+
+  for (const allocation of activeAllocs) {
     if (allocation.reporting_lead_id) return allocation.reporting_lead_id;
   }
-  for (const allocation of allocations ?? []) {
+  for (const allocation of activeAllocs) {
     const projectLead = (allocation.projects as { project_lead_id?: string | null } | null)
       ?.project_lead_id;
     if (projectLead) return projectLead;
@@ -234,6 +246,7 @@ export const submitRequest = createServerFn({ method: "POST" })
 async function loadRequestBundle(
   supabase: SupabaseClient<Database>,
   requestIds: string[],
+  viewerIsSuperAdmin = false,
 ) {
   if (requestIds.length === 0) return {};
   const { data } = await supabase
@@ -246,7 +259,7 @@ async function loadRequestBundle(
   const personIds = (data ?? []).flatMap((row) => [row.approver_id, row.decided_by]);
   const [names, roleLabels] = await Promise.all([
     loadProfileNames(supabase, personIds),
-    loadPrimaryRoleLabels(personIds),
+    loadPrimaryRoleLabels(personIds, viewerIsSuperAdmin),
   ]);
 
   const grouped: Record<
@@ -318,7 +331,7 @@ export const listRequestQueue = createServerFn({ method: "GET" })
       canLead && !isAdminEscalator
         ? resolveSupervisorScope(supabase, userId, actor.roles)
         : Promise.resolve(null),
-      myRoles.includes("super_admin") ? Promise.resolve(new Set<string>()) : loadProtectedAccountIds(supabase),
+      loadProtectedAccountIds(supabase),
       supabase.from("request_approvals").select("request_id").eq("approver_id", userId),
       supabase
         .from("requests")
@@ -338,7 +351,7 @@ export const listRequestQueue = createServerFn({ method: "GET" })
       : visibleRaw;
 
     const [approvals, names] = await Promise.all([
-      loadRequestBundle(supabase, requests.map((r) => r.id)),
+      loadRequestBundle(supabase, requests.map((r) => r.id), myRoles.includes("super_admin")),
       loadProfileNames(supabase, requests.map((r) => r.user_id)),
     ]);
 
@@ -596,13 +609,19 @@ export const decideRequest = createServerFn({ method: "POST" })
       })),
     });
 
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const protectedIds = await loadProtectedAccountIds(supabase);
+    const approverDisplayName = protectedIds.has(userId)
+      ? "System Administrator"
+      : (me?.full_name ?? "An approver");
+
     const notified = await notify(supabase, {
       userId: request.user_id,
       actorId: userId,
       type: `request.${data.tier}.${data.decision}`,
       title:
         overall === "pending"
-          ? `${me?.full_name ?? "An approver"} ${data.decision} your request (${stageLabel} stage)`
+          ? `${approverDisplayName} ${data.decision} your request (${stageLabel} stage)`
           : `Your ${request.request_type.replace(/_/g, " ")} request was ${overall}`,
       body: data.note?.trim() || null,
       entityType: "request",

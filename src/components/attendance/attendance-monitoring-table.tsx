@@ -124,8 +124,10 @@ function renderBreakStatusBadge(row: OversightRow) {
         </span>
       );
     }
-    const label =
-      row.breakStatus === "on_lunch"
+    const openBreakItem = row.breaks.find((b) => !b.endedAt);
+    const label = openBreakItem?.policyName
+      ? `On ${openBreakItem.policyName}`
+      : row.breakStatus === "on_lunch"
         ? "On Lunch"
         : row.breakStatus === "on_short_break"
           ? "On Short Break"

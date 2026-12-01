@@ -14,6 +14,7 @@ import {
 } from "./recruitment/pipeline";
 import { isMissingSchemaResourceError } from "./schema-compat.server";
 import { ORG_TIMEZONE } from "./timezone";
+import { isProtectedAccountId, loadProtectedAccountIds } from "./work-type.server";
 
 export { formatInterviewIstSlot };
 
@@ -57,23 +58,23 @@ export const listInterviews = createServerFn({ method: "GET" })
       ivQuery,
       canReadAll
         ? supabase
-            .from("interview_feedback")
-            .select("*")
-            .order("submitted_at", { ascending: false })
+          .from("interview_feedback")
+          .select("*")
+          .order("submitted_at", { ascending: false })
         : supabase
-            .from("interview_feedback")
-            .select("*")
-            .eq("interviewer_id", userId)
-            .order("submitted_at", { ascending: false }),
+          .from("interview_feedback")
+          .select("*")
+          .eq("interviewer_id", userId)
+          .order("submitted_at", { ascending: false }),
       canManage || canReadAll
         ? supabase
-            .from("candidates")
-            .select("id, candidate_code, full_name, email, designation, department_id, status, resume_path, resume_file_name")
-            .order("created_at", { ascending: false })
-            .limit(300)
+          .from("candidates")
+          .select("id, candidate_code, full_name, email, designation, department_id, status, resume_path, resume_file_name")
+          .order("created_at", { ascending: false })
+          .limit(300)
         : supabase
-            .from("candidates")
-            .select("id, candidate_code, full_name, email, designation, department_id, status, resume_path, resume_file_name"),
+          .from("candidates")
+          .select("id, candidate_code, full_name, email, designation, department_id, status, resume_path, resume_file_name"),
       supabase
         .from("office_locations")
         .select("id, name, address, is_active")
@@ -191,20 +192,20 @@ export const listInterviews = createServerFn({ method: "GET" })
 
     const schedulableCandidates = canManage
       ? candidateRows
-          .filter(
-            (c) =>
-              c.status !== "rejected" &&
-              c.status !== "withdrawn" &&
-              c.status !== "onboarding",
-          )
-          .map((c) => ({
-            id: c.id,
-            candidateCode: c.candidate_code,
-            fullName: c.full_name,
-            email: c.email,
-            designation: c.designation,
-            status: c.status,
-          }))
+        .filter(
+          (c) =>
+            c.status !== "rejected" &&
+            c.status !== "withdrawn" &&
+            c.status !== "onboarding",
+        )
+        .map((c) => ({
+          id: c.id,
+          candidateCode: c.candidate_code,
+          fullName: c.full_name,
+          email: c.email,
+          designation: c.designation,
+          status: c.status,
+        }))
       : [];
 
     return {
@@ -609,12 +610,17 @@ export const submitInterviewFeedback = createServerFn({ method: "POST" })
     });
 
     if (interview.scheduled_by && interview.scheduled_by !== userId) {
+      const protectedIds = await loadProtectedAccountIds(supabase);
+      const hideActorIdentity =
+        isProtectedAccountId(userId, protectedIds) &&
+        !isProtectedAccountId(interview.scheduled_by, protectedIds);
+      const displayActorName = hideActorIdentity ? "System Administrator" : actor.fullName;
       await notify(supabase, {
         userId: interview.scheduled_by,
-        actorId: userId,
+        actorId: hideActorIdentity ? null : userId,
         type: "interview.feedback_submitted",
         title: `Scorecard submitted (${interview.round_name})`,
-        body: `${actor.fullName} rated ${data.rating}/5 (${INTERVIEW_RECOMMENDATION_LABELS[data.recommendation]})`,
+        body: `${displayActorName} rated ${data.rating}/5 (${INTERVIEW_RECOMMENDATION_LABELS[data.recommendation]})`,
         entityType: "candidate",
         entityId: interview.candidate_id,
         section: "interviews",

@@ -23,6 +23,7 @@ import {
   slotKeyFor,
   type GeneratedSlot,
   type ScheduledBreakKind,
+  type ScheduledBreakWindow,
 } from "./shift/shift-policy";
 
 export type DaySlot = {
@@ -41,6 +42,7 @@ export type DaySlot = {
   requiredMinutes: number;
   isScheduledBreakOnly: boolean;
   breakKinds: ScheduledBreakKind[];
+  breakLabels?: string[] | undefined;
 };
 
 export const START_HOUR = 10;
@@ -61,12 +63,17 @@ function toDaySlot(g: GeneratedSlot): DaySlot {
     requiredMinutes: g.requiredMinutes,
     isScheduledBreakOnly: g.isScheduledBreakOnly,
     breakKinds: g.breakKinds,
+    breakLabels: g.breakLabels ?? [],
   };
 }
 
-/** Slots for an effective shift (HH:MM strings, IST). */
-export function buildDaySlotsForShift(shiftStart: string, shiftEnd: string): DaySlot[] {
-  return generateDaySlots(shiftStart, shiftEnd).map(toDaySlot);
+/** Slots for an effective shift (HH:MM strings, IST) and optional dynamic scheduled breaks. */
+export function buildDaySlotsForShift(
+  shiftStart: string,
+  shiftEnd: string,
+  scheduledBreaks?: readonly ScheduledBreakWindow[],
+): DaySlot[] {
+  return generateDaySlots(shiftStart, shiftEnd, scheduledBreaks).map(toDaySlot);
 }
 
 /** Baseline 10:00–18:00 schedule (used only when no effective shift is supplied). */

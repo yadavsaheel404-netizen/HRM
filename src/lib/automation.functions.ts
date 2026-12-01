@@ -10,7 +10,9 @@ export const getAutomationOverview = createServerFn({ method: "GET" })
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "automation:run:all");
 
-    const [settings, runs, flags] = await Promise.all([
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const { excludeProtectedAccounts } = await import("./work-type");
+    const [settings, runs, flags, protectedIds] = await Promise.all([
       supabase.from("automation_settings").select("*").eq("id", "default").maybeSingle(),
       supabase.from("automation_runs").select("*").order("started_at", { ascending: false }).limit(15),
       supabase
@@ -18,13 +20,15 @@ export const getAutomationOverview = createServerFn({ method: "GET" })
         .select("id, rule, user_id, work_date, severity, message, detail, created_at, resolved_at")
         .order("created_at", { ascending: false })
         .limit(200),
+      loadProtectedAccountIds(supabase),
     ]);
 
-    const names = await loadProfileNames(supabase, (flags.data ?? []).map((f) => f.user_id));
+    const visibleFlags = excludeProtectedAccounts(flags.data ?? [], protectedIds);
+    const names = await loadProfileNames(supabase, visibleFlags.map((f) => f.user_id));
     return {
       settings: settings.data,
       runs: runs.data ?? [],
-      flags: (flags.data ?? []).map((f) => ({ ...f, userName: nameOf(names, f.user_id) })),
+      flags: visibleFlags.map((f) => ({ ...f, userName: nameOf(names, f.user_id) })),
     };
   });
 

@@ -83,6 +83,19 @@ export const ATTENDANCE_MONITORING_COLUMNS: CsvColumn<OversightRow>[] = [
     value: (r) => r.shortBreak?.returnStatus ?? "not_taken",
   },
   {
+    key: "scheduledBreaksDetail",
+    header: "Scheduled Breaks Taken",
+    value: (r) =>
+      r.scheduledBreaksTaken.length === 0
+        ? "None"
+        : r.scheduledBreaksTaken
+            .map((b) => {
+              const label = b.policyName || b.category.replace(/_/g, " ");
+              return `${label} (${formatIstTime(b.startedAt)}–${formatIstTime(b.endedAt)}, ${b.durationMinutes}m, ${b.returnStatus.replace(/_/g, " ")})`;
+            })
+            .join("; "),
+  },
+  {
     key: "personalizedBreaksCount",
     header: "Personalized Breaks Count",
     value: (r) => r.personalizedBreaks.length,

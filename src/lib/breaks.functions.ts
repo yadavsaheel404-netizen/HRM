@@ -5,14 +5,14 @@ import { loadDay, notify } from "./daily-queries.server";
 import { writeAudit } from "./audit.server";
 import { todayIso } from "./timezone";
 import {
-  evaluateBreakWindow,
   calculateExpectedReturn,
   calculateBreakCompletion,
-  evaluateScheduledBreakEligibility,
-  getIstWallClock,
-  SHORT_BREAK_WINDOW,
-  type ValidBreakCategory,
 } from "./breaks/break-management";
+import {
+  evaluateDynamicScheduledBreakEligibility,
+  evaluateDynamicScheduledBreakWindow,
+} from "./breaks/break-policy";
+import { loadResolvedBreaksForEmployee } from "./breaks/break-policy.server";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 
 const admin = supabaseAdmin as any;
@@ -89,33 +89,37 @@ export const requestPersonalizedBreak = createServerFn({ method: "POST" })
       throw new Error(error?.message || "Failed to submit personalized break request.");
     }
 
-    // Notify HR users
-    const { data: hrRoles } = await admin
-      .from("user_roles")
-      .select("user_id")
-      .in("role", ["hr", "admin"]);
+    // Notify HR users (unless requester is a protected Super Admin identity)
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const protectedIds = await loadProtectedAccountIds(admin);
+    if (!protectedIds.has(userId)) {
+      const { data: hrRoles } = await admin
+        .from("user_roles")
+        .select("user_id")
+        .in("role", ["hr", "admin"]);
 
-    const hrUserIds: string[] = Array.from(
-      new Set<string>(
-        (hrRoles || [])
-          .map((r: any) => String(r.user_id))
-          .filter((id: string) => Boolean(id) && id !== userId),
-      ),
-    );
-    for (const hrId of hrUserIds) {
-      await notify(supabaseAdmin, {
-        userId: hrId,
-        actorId: userId,
-        type: "break_request",
-        title: "Personalized Break Request",
-        body: `An employee has requested a personalized break (${data.totalMinutes} mins). HR approval required.`,
-        entityType: "break_request",
-        entityId: reqRow.id,
-        section: "breaks",
-        actionLabel: "Review Break",
-        actionUrl: `/requests?section=breaks&breakRequestId=${reqRow.id}`,
-        metadata: { workDate, employeeId: userId },
-      });
+      const hrUserIds: string[] = Array.from(
+        new Set<string>(
+          (hrRoles || [])
+            .map((r: any) => String(r.user_id))
+            .filter((id: string) => Boolean(id) && !protectedIds.has(id) && id !== userId),
+        ),
+      );
+      for (const hrId of hrUserIds) {
+        await notify(supabaseAdmin, {
+          userId: hrId,
+          actorId: userId,
+          type: "break_request",
+          title: "Personalized Break Request",
+          body: `An employee has requested a personalized break (${data.totalMinutes} mins). HR approval required.`,
+          entityType: "break_request",
+          entityId: reqRow.id,
+          section: "breaks",
+          actionLabel: "Review Break",
+          actionUrl: `/requests?section=breaks&breakRequestId=${reqRow.id}`,
+          metadata: { workDate, employeeId: userId },
+        });
+      }
     }
 
     return { request: reqRow };
@@ -183,6 +187,11 @@ export const decidePersonalizedBreak = createServerFn({ method: "POST" })
       .single();
 
     if (!reqRow) throw new Error("Break request not found.");
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const protectedIds = await loadProtectedAccountIds(supabase);
+    if (protectedIds.has(reqRow.user_id) && !actor.roles.includes("super_admin")) {
+      throw new Error("Break request not found.");
+    }
     if (reqRow.status !== "pending") {
       throw new Error(`This request has already been decided (${reqRow.status}).`);
     }
@@ -262,41 +271,48 @@ export const listPersonalizedBreakRequests = createServerFn({ method: "GET" })
       query = query.eq("user_id", userId);
     }
 
-    const { data: rows, error } = await query;
+    const [{ data: rows, error }, protectedIds] = await Promise.all([
+      query,
+      (await import("./work-type.server")).loadProtectedAccountIds(supabase),
+    ]);
     if (error) throw error;
 
-    const requests: BreakRequestRow[] = (rows || []).map((r: any) => ({
-      id: r.id,
-      userId: r.user_id,
-      fullName: r.profiles?.full_name || "Unknown",
-      workEmail: r.profiles?.work_email || "",
-      workDate: r.work_date,
-      requestedMinutes: r.requested_minutes,
-      reason: r.reason,
-      status: r.status,
-      approvedMinutes: r.approved_minutes,
-      decidedBy: r.decided_by,
-      decidedAt: r.decided_at,
-      decisionNote: r.decision_note,
-      consumedBreakId: r.consumed_break_id,
-      createdAt: r.created_at,
-    }));
+    const requests: BreakRequestRow[] = (rows || [])
+      .filter((r: any) => !protectedIds.has(r.user_id) || r.user_id === userId)
+      .map((r: any) => ({
+        id: r.id,
+        userId: r.user_id,
+        fullName: r.profiles?.full_name || "Unknown",
+        workEmail: r.profiles?.work_email || "",
+        workDate: r.work_date,
+        requestedMinutes: r.requested_minutes,
+        reason: r.reason,
+        status: r.status,
+        approvedMinutes: r.approved_minutes,
+        decidedBy: r.decided_by,
+        decidedAt: r.decided_at,
+        decisionNote: r.decision_note,
+        consumedBreakId: r.consumed_break_id,
+        createdAt: r.created_at,
+      }));
 
     return { requests };
   });
 
 /**
- * Start an official break (Lunch, Short Break, or Approved Personalized Break).
- * Enforces server-authoritative windows, single-break-per-day, and concurrency locks.
+ * Start an official break (Configured Scheduled Break or Approved Personalized Break).
+ * Enforces server-authoritative windows, single-break-per-policy-series-per-day, and concurrency locks.
  */
 export const startBreakStrict = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .validator((input: { category: ValidBreakCategory; requestId?: string | null }) => {
-    if (!["lunch", "short_break", "personal"].includes(input?.category)) {
-      throw new Error("Invalid break type. Choose Lunch Break, Short Break, or Personalized Break.");
-    }
-    return input;
-  })
+  .validator(
+    (input: { category: string; requestId?: string | null; policyId?: string | null }) => {
+      if (!["lunch", "short_break", "personal", "other", "meeting", "training"].includes(input?.category)) {
+        throw new Error("Invalid break type.");
+      }
+      return input;
+    },
+  )
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     const now = new Date();
@@ -323,55 +339,16 @@ export const startBreakStrict = createServerFn({ method: "POST" })
       throw new Error("You already have an active break running. End your current break before starting another.");
     }
 
+    let startedAt: Date = now;
     let expectedEndAt: Date;
     let allowedMinutes: number;
     let breakRequestId: string | null = null;
     let breakNote: string | null = null;
+    let resolvedCategory: string = data.category;
+    let snapshotFields: Record<string, unknown> = {};
 
-    if (data.category === "lunch") {
-      // 3A. Lunch Break Window & 1-per-day enforcement
-      const { data: existingLunch } = await admin
-        .from("break_logs")
-        .select("id")
-        .eq("day_id", day.id)
-        .eq("category", "lunch")
-        .eq("is_legacy", false)
-        .maybeSingle();
-
-      if (existingLunch) {
-        throw new Error("You have already completed your lunch break for today.");
-      }
-
-      const windowEval = evaluateBreakWindow("lunch", now, workDate);
-      if (!windowEval.canStart) {
-        throw new Error(windowEval.reason);
-      }
-
-      expectedEndAt = calculateExpectedReturn("lunch", workDate, now);
-      allowedMinutes = 60;
-    } else if (data.category === "short_break") {
-      // 3B. Short Break Window & 1-per-day enforcement
-      const { data: existingShort } = await admin
-        .from("break_logs")
-        .select("id")
-        .eq("day_id", day.id)
-        .eq("category", "short_break")
-        .eq("is_legacy", false)
-        .maybeSingle();
-
-      if (existingShort) {
-        throw new Error("You have already completed your short break for today.");
-      }
-
-      const windowEval = evaluateBreakWindow("short_break", now, workDate);
-      if (!windowEval.canStart) {
-        throw new Error(windowEval.reason);
-      }
-
-      expectedEndAt = calculateExpectedReturn("short_break", workDate, now);
-      allowedMinutes = 15;
-    } else {
-      // 3C. Personalized Break: requires approved, unconsumed request
+    if (data.category === "personal") {
+      // 3A. Personalized Break: independent of scheduled breaks; requires approved, unconsumed request
       if (!data.requestId) {
         throw new Error("A valid approved personalized break request is required.");
       }
@@ -406,23 +383,71 @@ export const startBreakStrict = createServerFn({ method: "POST" })
       expectedEndAt = calculateExpectedReturn("personal", workDate, now, allowedMinutes);
       breakRequestId = reqRow.id;
       breakNote = reqRow.reason;
+      startedAt = now;
+    } else {
+      // 3B. Scheduled Break: resolve dynamically from break_policies
+      const { scheduledBreaks, schemaReady } = await loadResolvedBreaksForEmployee(
+        admin,
+        userId,
+        workDate,
+      );
+      const policy =
+        (data.policyId
+          ? scheduledBreaks.find((p) => p.id === data.policyId || p.seriesId === data.policyId)
+          : undefined) ??
+        scheduledBreaks.find((p) => p.category === data.category);
+
+      if (!policy) {
+        throw new Error("This scheduled break is not configured or active for today.");
+      }
+
+      const { data: existingToday } = await admin
+        .from("break_logs")
+        .select("*")
+        .eq("day_id", day.id);
+
+      const alreadyTaken = (existingToday || []).some((b: any) =>
+        schemaReady
+          ? b.break_policy_series_id === policy.seriesId ||
+            (!b.break_policy_series_id && b.category === policy.category && b.is_legacy !== true)
+          : b.category === policy.category && b.is_legacy !== true,
+      );
+
+      if (alreadyTaken) {
+        throw new Error(`You have already completed ${policy.name} for today.`);
+      }
+
+      const windowEval = evaluateDynamicScheduledBreakWindow(policy, workDate, now);
+      if (!windowEval.canStart) {
+        throw new Error(windowEval.reason);
+      }
+
+      const scheduledStart = new Date(`${workDate}T${policy.startTime}:00+05:30`);
+      startedAt = policy.autoStart ? scheduledStart : now;
+      expectedEndAt = new Date(windowEval.expectedEndIso);
+      allowedMinutes = policy.durationMinutes;
+      resolvedCategory = policy.category;
+      breakNote = policy.name;
+      if (schemaReady) {
+        snapshotFields = {
+          break_policy_id: policy.id,
+          break_policy_series_id: policy.seriesId,
+          break_policy_name: policy.name,
+          break_policy_version: policy.version,
+          scheduled_start_at: scheduledStart.toISOString(),
+          scheduled_end_at: windowEval.expectedEndIso,
+          auto_started: false,
+        };
+      }
     }
 
-    // 4. Determine authoritative started_at timestamp
-    const startedAt =
-      data.category === "lunch"
-        ? new Date(`${workDate}T13:30:00+05:30`)
-        : data.category === "short_break"
-          ? new Date(`${workDate}T16:45:00+05:30`)
-          : now;
-
-    // 5. Insert into break_logs
+    // 4. Insert into break_logs
     const { data: newBreak, error: insertError } = await admin
       .from("break_logs")
       .insert({
         day_id: day.id,
         user_id: userId,
-        category: data.category,
+        category: resolvedCategory,
         started_at: startedAt.toISOString(),
         expected_end_at: expectedEndAt.toISOString(),
         allowed_minutes: allowedMinutes,
@@ -431,6 +456,7 @@ export const startBreakStrict = createServerFn({ method: "POST" })
         break_request_id: breakRequestId,
         note: breakNote,
         is_legacy: false,
+        ...snapshotFields,
       })
       .select("*")
       .single();
@@ -555,7 +581,7 @@ export const endBreakStrict = createServerFn({ method: "POST" })
 
 export type ActiveBreakState = {
   id: string;
-  category: "lunch" | "short_break" | "personal" | string;
+  category: "lunch" | "short_break" | "personal" | "meeting" | "training" | "other" | string;
   started_at: string;
   expected_end_at?: string | null;
   allowed_minutes?: number | null;
@@ -564,13 +590,24 @@ export type ActiveBreakState = {
   break_request_id?: string | null;
   note?: string | null;
   work_date?: string;
+  break_policy_id?: string | null;
+  break_policy_series_id?: string | null;
+  break_policy_name?: string | null;
+  break_policy_version?: number | null;
+  scheduled_start_at?: string | null;
+  scheduled_end_at?: string | null;
+  auto_started?: boolean | null;
+  alert_enabled?: boolean | null;
+  alert_repeat_seconds?: number | null;
+  manual_return_confirmation?: boolean | null;
 } | null;
 
 /**
- * Server-authoritative scheduled break reconciler.
- * Automatically initiates Lunch Break (1:30 PM - 2:30 PM IST) and Short Break (4:45 PM - 5:00 PM IST)
- * for checked-in employees, without requiring manual button clicks.
- * If an active break is running (including personalized), returns that active break.
+ * Server-authoritative dynamic scheduled break reconciler.
+ * Automatically initiates any currently due, auto-start-enabled scheduled break from
+ * `break_policies` for checked-in employees on working days.
+ * When 0 scheduled breaks are configured, no scheduled breaks ever auto-start.
+ * If an open break is already running (including Personalized Break), returns it immediately.
  */
 export async function reconcileScheduledBreaksInternal(
   userId: string,
@@ -578,181 +615,173 @@ export async function reconcileScheduledBreaksInternal(
 ): Promise<{ activeBreak: ActiveBreakState }> {
   const workDate = todayIso();
 
-  // 1. Priority 1: Check if there is ALREADY an open active break for this user in break_logs
-  // Regardless of date boundary, if a break is running for this user, it must be returned immediately!
+  // 1. Priority 1: Return any existing open break immediately
   const { data: openBreak } = await admin
     .from("break_logs")
-    .select(
-      "id, category, started_at, expected_end_at, allowed_minutes, return_status, overtime_seconds, break_request_id, note, day_id",
-    )
+    .select("*")
     .eq("user_id", userId)
     .is("ended_at", null)
     .maybeSingle();
 
   if (openBreak) {
+    let alertEnabled: boolean | null = null;
+    let alertRepeatSeconds: number | null = null;
+    let manualReturnConfirmation: boolean | null = null;
+    if (openBreak.break_policy_series_id) {
+      const { scheduledBreaks } = await loadResolvedBreaksForEmployee(admin, userId, workDate);
+      const match = scheduledBreaks.find((p) => p.seriesId === openBreak.break_policy_series_id);
+      if (match) {
+        alertEnabled = match.alertEnabled;
+        alertRepeatSeconds = match.alertRepeatSeconds;
+        manualReturnConfirmation = match.manualReturnConfirmation;
+      }
+    }
     return {
       activeBreak: {
         ...openBreak,
         work_date: workDate,
+        alert_enabled: alertEnabled,
+        alert_repeat_seconds: alertRepeatSeconds,
+        manual_return_confirmation: manualReturnConfirmation,
       },
     };
   }
 
-  // 2. Fetch today's attendance day for auto-scheduling checks
+  // 2. Fetch today's attendance day
   const { data: day } = await admin
     .from("attendance_days")
-    .select("id, check_in_at, check_out_at, status")
+    .select("id, check_in_at, check_out_at, status, exception_type")
     .eq("user_id", userId)
     .eq("work_date", workDate)
     .maybeSingle();
 
-  // Absent, on leave, not checked in, or already checked out -> no scheduled breaks
-  if (!day || !day.check_in_at || day.check_out_at) {
+  // Not checked in, already checked out, or non-working day -> no scheduled breaks
+  if (
+    !day ||
+    !day.check_in_at ||
+    day.check_out_at ||
+    ["leave", "holiday", "weekly_off"].includes(String(day.exception_type || "")) ||
+    ["on_leave", "holiday", "weekly_off"].includes(String(day.status || ""))
+  ) {
     return { activeBreak: null };
   }
 
-  // 3. Fetch all completed or existing breaks for today to check if lunch or short break was already taken
+  // 3. Load dynamic configured breaks for this employee & workDate
+  const { scheduledBreaks, schemaReady } = await loadResolvedBreaksForEmployee(
+    admin,
+    userId,
+    workDate,
+  );
+  if (scheduledBreaks.length === 0) {
+    return { activeBreak: null };
+  }
+
+  // 4. Load today's existing break logs
   const { data: existingBreaks } = await admin
     .from("break_logs")
-    .select("category, is_legacy, ended_at")
+    .select("*")
     .eq("day_id", day.id);
 
-  const hasLunch = (existingBreaks || []).some((b: any) => b.category === "lunch" && b.is_legacy !== true);
-  const hasShortBreak = (existingBreaks || []).some((b: any) => b.category === "short_break" && b.is_legacy !== true);
+  // Evaluate in reverse chronological order so later active windows take priority
+  const candidates = [...scheduledBreaks].sort((a, b) => b.startMinutes - a.startMinutes);
 
-  const currentIst = getIstWallClock(now);
-  const isShortBreakTime =
-    currentIst.totalSecondsFromMidnight >= SHORT_BREAK_WINDOW.startHour * 3600 + SHORT_BREAK_WINDOW.startMinute * 60;
+  for (const policy of candidates) {
+    const alreadyTaken = (existingBreaks || []).some((b: any) =>
+      schemaReady
+        ? b.break_policy_series_id === policy.seriesId ||
+          (!b.break_policy_series_id && b.category === policy.category && b.is_legacy !== true)
+        : b.category === policy.category && b.is_legacy !== true,
+    );
+    if (alreadyTaken) continue;
 
-  // 4. If in or past short break time (4:45 PM IST), prioritize evaluating Short Break
-  if (isShortBreakTime) {
-    if (!hasShortBreak) {
-      const shortEval = evaluateScheduledBreakEligibility("short_break", {
-        checkInAt: day.check_in_at,
-        checkOutAt: day.check_out_at,
-        currentTime: now,
-        workDate,
-      });
+    const eligibility = evaluateDynamicScheduledBreakEligibility(policy, {
+      checkInAt: day.check_in_at,
+      checkOutAt: day.check_out_at,
+      dayStatus: day.status,
+      exceptionType: day.exception_type,
+      currentTime: now,
+      workDate,
+    });
+    if (!eligibility.eligible) continue;
 
-      if (shortEval.eligible) {
-        const { data: newShort, error: shortErr } = await admin
-          .from("break_logs")
-          .insert({
-            day_id: day.id,
-            user_id: userId,
-            category: "short_break",
-            started_at: shortEval.startedAtIso,
-            expected_end_at: shortEval.expectedEndIso,
-            allowed_minutes: shortEval.allowedMinutes,
-            return_status: "on_time",
-            overtime_seconds: 0,
-            is_legacy: false,
-            note: "Auto-started scheduled short break",
-          })
-          .select(
-            "id, category, started_at, expected_end_at, allowed_minutes, return_status, overtime_seconds, break_request_id, note",
-          )
-          .single();
-
-        if (shortErr?.code === "23505") {
-          const { data: existingOpen } = await admin
-            .from("break_logs")
-            .select("id, category, started_at, expected_end_at, allowed_minutes, return_status, overtime_seconds, break_request_id, note")
-            .eq("user_id", userId)
-            .is("ended_at", null)
-            .maybeSingle();
-          if (existingOpen) {
-            return { activeBreak: { ...existingOpen, work_date: workDate } };
-          }
+    const snapshotCols = schemaReady
+      ? {
+          break_policy_id: policy.id,
+          break_policy_series_id: policy.seriesId,
+          break_policy_name: policy.name,
+          break_policy_version: policy.version,
+          scheduled_start_at: eligibility.scheduledStartAtIso,
+          scheduled_end_at: eligibility.scheduledEndAtIso,
+          auto_started: true,
         }
+      : {};
 
-        if (!shortErr && newShort) {
-          await writeAudit(supabaseAdmin, {
-            actorId: userId,
-            action: "break.auto_started",
-            entityType: "break_logs",
-            entityId: newShort.id,
-            detail: {
-              category: "short_break",
-              started_at: newShort.started_at,
-              expected_end_at: newShort.expected_end_at,
-              allowed_minutes: newShort.allowed_minutes,
-              schedule: "4:45 PM - 5:00 PM IST",
-            },
-          });
-          return {
-            activeBreak: {
-              ...newShort,
-              work_date: workDate,
-            },
-          };
-        }
+    const { data: created, error: createErr } = await admin
+      .from("break_logs")
+      .insert({
+        day_id: day.id,
+        user_id: userId,
+        category: policy.category,
+        started_at: eligibility.startedAtIso,
+        expected_end_at: eligibility.expectedEndIso,
+        allowed_minutes: eligibility.allowedMinutes,
+        return_status: "on_time",
+        overtime_seconds: 0,
+        is_legacy: false,
+        note: `Auto-started ${policy.name}`,
+        ...snapshotCols,
+      })
+      .select("*")
+      .single();
+
+    if (createErr?.code === "23505") {
+      const { data: existingOpen } = await admin
+        .from("break_logs")
+        .select("*")
+        .eq("user_id", userId)
+        .is("ended_at", null)
+        .maybeSingle();
+      if (existingOpen) {
+        return {
+          activeBreak: {
+            ...existingOpen,
+            work_date: workDate,
+            alert_enabled: policy.alertEnabled,
+            alert_repeat_seconds: policy.alertRepeatSeconds,
+            manual_return_confirmation: policy.manualReturnConfirmation,
+          },
+        };
       }
+      continue;
     }
-  } else {
-    // 5. If before short break time, evaluate Lunch Break (1:30 PM - 2:30 PM IST)
-    if (!hasLunch) {
-      const lunchEval = evaluateScheduledBreakEligibility("lunch", {
-        checkInAt: day.check_in_at,
-        checkOutAt: day.check_out_at,
-        currentTime: now,
-        workDate,
+
+    if (!createErr && created) {
+      await writeAudit(supabaseAdmin, {
+        actorId: userId,
+        action: "break.auto_started",
+        entityType: "break_logs",
+        entityId: created.id,
+        detail: {
+          category: policy.category,
+          policyId: policy.id,
+          policySeriesId: policy.seriesId,
+          policyName: policy.name,
+          policyVersion: policy.version,
+          started_at: created.started_at,
+          expected_end_at: created.expected_end_at,
+          allowed_minutes: created.allowed_minutes,
+          schedule: policy.windowLabel,
+        },
       });
-
-      if (lunchEval.eligible) {
-        const { data: newLunch, error: lunchErr } = await admin
-          .from("break_logs")
-          .insert({
-            day_id: day.id,
-            user_id: userId,
-            category: "lunch",
-            started_at: lunchEval.startedAtIso,
-            expected_end_at: lunchEval.expectedEndIso,
-            allowed_minutes: lunchEval.allowedMinutes,
-            return_status: "on_time",
-            overtime_seconds: 0,
-            is_legacy: false,
-            note: "Auto-started scheduled lunch break",
-          })
-          .select(
-            "id, category, started_at, expected_end_at, allowed_minutes, return_status, overtime_seconds, break_request_id, note",
-          )
-          .single();
-
-        if (lunchErr?.code === "23505") {
-          const { data: existingOpen } = await admin
-            .from("break_logs")
-            .select("id, category, started_at, expected_end_at, allowed_minutes, return_status, overtime_seconds, break_request_id, note")
-            .eq("user_id", userId)
-            .is("ended_at", null)
-            .maybeSingle();
-          if (existingOpen) {
-            return { activeBreak: { ...existingOpen, work_date: workDate } };
-          }
-        }
-
-        if (!lunchErr && newLunch) {
-          await writeAudit(supabaseAdmin, {
-            actorId: userId,
-            action: "break.auto_started",
-            entityType: "break_logs",
-            entityId: newLunch.id,
-            detail: {
-              category: "lunch",
-              started_at: newLunch.started_at,
-              expected_end_at: newLunch.expected_end_at,
-              allowed_minutes: newLunch.allowed_minutes,
-              schedule: "1:30 PM - 2:30 PM IST",
-            },
-          });
-          return {
-            activeBreak: {
-              ...newLunch,
-              work_date: workDate,
-            },
-          };
-        }
-      }
+      return {
+        activeBreak: {
+          ...created,
+          work_date: workDate,
+          alert_enabled: policy.alertEnabled,
+          alert_repeat_seconds: policy.alertRepeatSeconds,
+          manual_return_confirmation: policy.manualReturnConfirmation,
+        },
+      };
     }
   }
 

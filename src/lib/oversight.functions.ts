@@ -184,11 +184,17 @@ export const reviewEodReport = createServerFn({ method: "POST" })
       .eq("id", userId)
       .maybeSingle();
 
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const protectedIds = await loadProtectedAccountIds(supabase);
+    const reviewerLabel = protectedIds.has(userId)
+      ? "System Administrator"
+      : (me?.full_name ?? "Your lead");
+
     const notified = await notify(supabase, {
       userId: report.user_id,
       actorId: userId,
       type: `eod.${action}`,
-      title: `${me?.full_name ?? "Your lead"} reviewed your ${report.work_date} EOD report`,
+      title: `${reviewerLabel} reviewed your ${report.work_date} EOD report`,
       body: `${action.replace(/_/g, " ")}${data.note?.trim() ? `: ${data.note.trim()}` : ""}`,
       entityType: "eod_report",
       entityId: report.id,
@@ -277,13 +283,20 @@ export const listAuditLog = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "audit:read:all");
-    const { data, error } = await supabase
-      .from("audit_logs")
-      .select("id, actor_email, action, entity_type, entity_id, detail, created_at")
-      .order("created_at", { ascending: false })
-      .limit(100);
+    const { loadActor } = await import("./actor.server");
+    const { loadProtectedAccountIds, maskProtectedAuditActor } = await import("./work-type.server");
+    const [actor, protectedIds, { data, error }] = await Promise.all([
+      loadActor(supabase, userId),
+      loadProtectedAccountIds(supabase),
+      supabase
+        .from("audit_logs")
+        .select("id, actor_id, actor_email, action, entity_type, entity_id, detail, created_at")
+        .order("created_at", { ascending: false })
+        .limit(100),
+    ]);
     if (error) throw error;
-    return data ?? [];
+    const isSuperAdmin = actor.roles.includes("super_admin");
+    return (data ?? []).map((row) => maskProtectedAuditActor(row, protectedIds, isSuperAdmin));
   });
 
 export const listCalendarDays = createServerFn({ method: "GET" })

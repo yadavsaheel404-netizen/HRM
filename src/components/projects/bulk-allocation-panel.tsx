@@ -3,18 +3,16 @@ import {
   Upload,
   Download,
   CheckCircle2,
-  AlertTriangle,
   XCircle,
   HelpCircle,
   Search,
   Sparkles,
   Users,
-  FileSpreadsheet,
-  Trash2,
   ArrowRight,
   UserCheck,
   ChevronLeft,
   ChevronRight,
+  Trash2,
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { toast } from "sonner";
@@ -46,8 +44,7 @@ export type BulkValidationStatus =
   | "needs_review"
   | "duplicate"
   | "invalid"
-  | "already_allocated"
-  | "capacity_conflict";
+  | "already_allocated";
 
 export type AllocationRowDraft = {
   id: string; // temporary row key
@@ -60,12 +57,10 @@ export type AllocationRowDraft = {
   roleInProject: string;
   reportingLeadId: string;
   reportingLeadName?: string | undefined;
-  allocationPct: number;
   hoursPerDay: number;
   startDate: string;
   endDate: string;
   dailyTaskTarget: string;
-  usedPct: number;
   status: BulkValidationStatus;
   statusMessage?: string | undefined;
 };
@@ -98,7 +93,6 @@ export function BulkAllocationPanel({
   const [workTypeFilter, setWorkTypeFilter] = useState("all");
   const [roleFilter, setRoleFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("all");
-  const [capacityFilter, setCapacityFilter] = useState("all");
   const [assignmentFilter, setAssignmentFilter] = useState<"unallocated_to_project" | "all">(
     "unallocated_to_project",
   );
@@ -108,7 +102,6 @@ export function BulkAllocationPanel({
   // Common settings bar for selected
   const [commonRole, setCommonRole] = useState("General Project Member");
   const [commonLeadId, setCommonLeadId] = useState("");
-  const [commonPct, setCommonPct] = useState(100);
   const [commonHours, setCommonHours] = useState(8);
   const [commonStartDate, setCommonStartDate] = useState(todayIso());
   const [commonEndDate, setCommonEndDate] = useState("");
@@ -145,12 +138,10 @@ export function BulkAllocationPanel({
       if (workTypeFilter !== "all" && e.workType !== workTypeFilter) return false;
       if (roleFilter !== "all" && !e.roles.includes(roleFilter)) return false;
       if (categoryFilter !== "all" && e.category !== categoryFilter) return false;
-      if (capacityFilter === "available" && e.usedPct >= 100) return false;
-      if (capacityFilter === "full" && e.usedPct < 100) return false;
       if (assignmentFilter === "unallocated_to_project" && e.isAllocatedToProject) return false;
       return true;
     });
-  }, [employees, searchSelect, deptFilter, workTypeFilter, roleFilter, categoryFilter, capacityFilter, assignmentFilter]);
+  }, [employees, searchSelect, deptFilter, workTypeFilter, roleFilter, categoryFilter, assignmentFilter]);
 
   // Pagination slice
   const totalPages = Math.max(1, Math.ceil(selectFilteredEmployees.length / pageSize));
@@ -190,20 +181,11 @@ export function BulkAllocationPanel({
     if (emp.accountStatus === "profile_pending") {
       return { status: "invalid", message: "Profile onboarding incomplete." };
     }
-    if (row.allocationPct <= 0 || row.allocationPct > 100) {
-      return { status: "invalid", message: "Allocation % must be between 1 and 100." };
-    }
     if (row.hoursPerDay <= 0 || row.hoursPerDay > 24) {
       return { status: "invalid", message: "Hours per day must be between 1 and 24." };
     }
     if (row.startDate && row.endDate && row.endDate < row.startDate) {
       return { status: "invalid", message: "End date cannot be earlier than start date." };
-    }
-    if (emp.usedPct + row.allocationPct > 100) {
-      return {
-        status: "capacity_conflict",
-        message: `Currently at ${emp.usedPct}%. Adding ${row.allocationPct}% puts them at ${emp.usedPct + row.allocationPct}%.`,
-      };
     }
     if (!row.roleInProject.trim()) {
       return { status: "needs_review", message: "Project role is recommended." };
@@ -234,16 +216,14 @@ export function BulkAllocationPanel({
           (isAnnotationMember
             ? "Annotation Contributor"
             : emp.workType === "engineering"
-            ? "Engineering Contributor"
-            : "General Project Member"),
+              ? "Engineering Contributor"
+              : "General Project Member"),
         reportingLeadId: commonLeadId || "",
         reportingLeadName: commonLeadId ? leadMap.get(commonLeadId) : "Default",
-        allocationPct: commonPct,
         hoursPerDay: commonHours,
         startDate: commonStartDate || todayIso(),
         endDate: commonEndDate || "",
         dailyTaskTarget: isAnnotationMember ? commonDailyTarget : "",
-        usedPct: emp.usedPct,
         status: "ready",
       };
       return draft;
@@ -268,7 +248,6 @@ export function BulkAllocationPanel({
         work_email: "employee@theaischool.co.in",
         project_role: projectWorkType === "annotation" ? "Annotation Contributor" : "Engineering Contributor",
         reporting_lead_email: sampleLead,
-        allocation_percentage: 100,
         hours_per_day: 8,
         start_date: todayIso(),
         end_date: "",
@@ -351,12 +330,10 @@ export function BulkAllocationPanel({
             roleInProject: String(row["project_role"] || "General Project Member").trim(),
             reportingLeadId: matchedLead?.id || "",
             reportingLeadName: matchedLead?.fullName || "Default",
-            allocationPct: Number(row["allocation_percentage"]) || 100,
             hoursPerDay: Number(row["hours_per_day"]) || 8,
             startDate: String(row["start_date"] || todayIso()).trim(),
             endDate: String(row["end_date"] || "").trim(),
             dailyTaskTarget: isAnnotationMember && row["daily_target"] ? String(row["daily_target"]) : "",
-            usedPct: matched?.usedPct ?? 0,
             status: "ready",
           };
         });
@@ -401,7 +378,7 @@ export function BulkAllocationPanel({
   // Bulk Submit Handler
   const handleBulkSubmit = async () => {
     const validRows = stagedRows.filter(
-      (r) => r.status === "ready" || r.status === "needs_review" || r.status === "capacity_conflict",
+      (r) => r.status === "ready" || r.status === "needs_review",
     );
 
     if (validRows.length === 0) {
@@ -415,12 +392,10 @@ export function BulkAllocationPanel({
         userId: r.userId,
         roleInProject: r.roleInProject || null,
         reportingLeadId: r.reportingLeadId || null,
-        allocationPct: r.allocationPct,
         hoursPerDay: r.hoursPerDay,
         startDate: r.startDate || todayIso(),
         endDate: r.endDate || null,
         dailyTaskTarget: r.dailyTaskTarget ? Number(r.dailyTaskTarget) : null,
-        overAllocationOverride: r.status === "capacity_conflict",
       }));
 
       const res = await bulkCreateAllocations({
@@ -460,12 +435,11 @@ export function BulkAllocationPanel({
   const counts = useMemo(() => {
     const ready = stagedRows.filter((r) => r.status === "ready").length;
     const review = stagedRows.filter((r) => r.status === "needs_review").length;
-    const conflict = stagedRows.filter((r) => r.status === "capacity_conflict").length;
     const invalid = stagedRows.filter(
       (r) => r.status === "invalid" || r.status === "duplicate" || r.status === "already_allocated",
     ).length;
-    const totalValid = ready + review + conflict;
-    return { ready, review, conflict, invalid, totalValid, total: stagedRows.length };
+    const totalValid = ready + review;
+    return { ready, review, invalid, totalValid, total: stagedRows.length };
   }, [stagedRows]);
 
   const toggleSelectAll = (checked: boolean) => {
@@ -497,8 +471,6 @@ export function BulkAllocationPanel({
         return <Badge variant="success" className="text-[10px] gap-1"><CheckCircle2 className="size-3" /> Ready</Badge>;
       case "needs_review":
         return <Badge variant="warning" className="text-[10px] gap-1"><HelpCircle className="size-3" /> Needs Review</Badge>;
-      case "capacity_conflict":
-        return <Badge variant="warning" className="text-[10px] gap-1 bg-amber-500/20 text-amber-800 dark:text-amber-200"><AlertTriangle className="size-3" /> Capacity Conflict</Badge>;
       case "already_allocated":
         return <Badge variant="neutral" className="text-[10px]">Already Allocated</Badge>;
       case "duplicate":
@@ -572,7 +544,7 @@ export function BulkAllocationPanel({
               </Button>
             </div>
 
-            <div className="grid gap-2.5 sm:grid-cols-2 md:grid-cols-4">
+            <div className="grid gap-2.5 sm:grid-cols-3">
               <div className="space-y-1">
                 <Label className="text-[11px] text-muted-foreground">Project Role</Label>
                 <Select value={commonRole} onValueChange={setCommonRole}>
@@ -607,18 +579,6 @@ export function BulkAllocationPanel({
               </div>
 
               <div className="space-y-1">
-                <Label className="text-[11px] text-muted-foreground">Allocation %</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={commonPct}
-                  onChange={(e) => setCommonPct(Number(e.target.value) || 100)}
-                  className="h-7 text-xs"
-                />
-              </div>
-
-              <div className="space-y-1">
                 <Label className="text-[11px] text-muted-foreground">Hours / Day</Label>
                 <Input
                   type="number"
@@ -633,7 +593,7 @@ export function BulkAllocationPanel({
           </div>
 
           {/* Filters */}
-          <div className="grid gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
+          <div className="grid gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5">
             <div className="relative lg:col-span-2">
               <Search className="absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
               <Input
@@ -685,23 +645,6 @@ export function BulkAllocationPanel({
                 <SelectItem value="hr">Human Resources</SelectItem>
                 <SelectItem value="training">Training</SelectItem>
                 <SelectItem value="other">Other / General</SelectItem>
-              </SelectContent>
-            </Select>
-
-            <Select
-              value={capacityFilter}
-              onValueChange={(v) => {
-                setCapacityFilter(v);
-                setPage(1);
-              }}
-            >
-              <SelectTrigger className="h-8 text-xs">
-                <SelectValue placeholder="Capacity" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Capacities</SelectItem>
-                <SelectItem value="available">Has Free Capacity (&lt;100%)</SelectItem>
-                <SelectItem value="full">Capacity Full (100%+)</SelectItem>
               </SelectContent>
             </Select>
 
@@ -776,7 +719,7 @@ export function BulkAllocationPanel({
                   <TableHead>Home Dept</TableHead>
                   <TableHead>Work Type</TableHead>
                   <TableHead>Primary Role</TableHead>
-                  <TableHead className="text-right">Current Load</TableHead>
+                  <TableHead className="text-right">Active Projects</TableHead>
                   <TableHead>Status</TableHead>
                 </TableRow>
               </TableHeader>
@@ -797,9 +740,8 @@ export function BulkAllocationPanel({
                     return (
                       <TableRow
                         key={emp.id}
-                        className={`hover:bg-muted/40 cursor-pointer ${
-                          isChecked ? "bg-primary/5" : ""
-                        } ${!isSelectable ? "opacity-60 bg-muted/20" : ""}`}
+                        className={`hover:bg-muted/40 cursor-pointer ${isChecked ? "bg-primary/5" : ""
+                          } ${!isSelectable ? "opacity-60 bg-muted/20" : ""}`}
                         onClick={() => isSelectable && toggleSelectOne(emp.id, !isChecked)}
                       >
                         <TableCell onClick={(e) => e.stopPropagation()}>
@@ -811,8 +753,8 @@ export function BulkAllocationPanel({
                               isAlreadyAllocated
                                 ? "Already allocated to this project"
                                 : isInactive
-                                ? `Account is ${emp.employmentStatus}`
-                                : "Select for project allocation"
+                                  ? `Account is ${emp.employmentStatus}`
+                                  : "Select for project allocation"
                             }
                           />
                         </TableCell>
@@ -833,21 +775,15 @@ export function BulkAllocationPanel({
                           {emp.primaryRole}
                         </TableCell>
                         <TableCell className="text-right font-mono text-xs tabular-nums">
-                          <span className={emp.usedPct >= 100 ? "text-amber-600 dark:text-amber-400 font-semibold" : ""}>
-                            {emp.usedPct}%
-                          </span>
+                          {emp.activeProjectCount}
                         </TableCell>
                         <TableCell>
                           {isAlreadyAllocated ? (
                             <Badge variant="neutral" className="text-[10px]">On Project</Badge>
                           ) : isInactive ? (
                             <Badge variant="destructive" className="text-[10px]">Inactive</Badge>
-                          ) : emp.usedPct >= 100 ? (
-                            <Badge variant="warning" className="text-[10px] bg-amber-500/20 text-amber-800 dark:text-amber-200">
-                              Full
-                            </Badge>
                           ) : (
-                            <Badge variant="success" className="text-[10px]">Available</Badge>
+                            <Badge variant="success" className="text-[10px]">Eligible</Badge>
                           )}
                         </TableCell>
                       </TableRow>
@@ -919,17 +855,6 @@ export function BulkAllocationPanel({
                 <CheckCircle2 className="size-3 text-emerald-600" />
                 Ready ({counts.ready})
               </Button>
-              {counts.conflict > 0 ? (
-                <Button
-                  size="sm"
-                  variant={statusFilter === "capacity_conflict" ? "default" : "outline"}
-                  onClick={() => setStatusFilter("capacity_conflict")}
-                  className="h-7 text-xs font-normal gap-1"
-                >
-                  <AlertTriangle className="size-3 text-amber-600" />
-                  Capacity Conflicts ({counts.conflict})
-                </Button>
-              ) : null}
               {counts.review > 0 ? (
                 <Button
                   size="sm"
@@ -976,7 +901,6 @@ export function BulkAllocationPanel({
                   <TableHead>Home Dept</TableHead>
                   <TableHead>Project Role</TableHead>
                   <TableHead>Lead</TableHead>
-                  <TableHead className="w-[80px]">Alloc %</TableHead>
                   <TableHead className="w-[70px]">Hrs/Day</TableHead>
                   <TableHead className="w-[40px]"></TableHead>
                 </TableRow>
@@ -1038,19 +962,6 @@ export function BulkAllocationPanel({
                           ))}
                         </SelectContent>
                       </Select>
-                    </TableCell>
-
-                    <TableCell>
-                      <Input
-                        type="number"
-                        min={1}
-                        max={100}
-                        value={row.allocationPct}
-                        onChange={(e) =>
-                          updateStagedRow(row.id, { allocationPct: Number(e.target.value) || 100 })
-                        }
-                        className="h-7 text-xs font-mono"
-                      />
                     </TableCell>
 
                     <TableCell>

@@ -390,7 +390,7 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
       canManage
         ? supabaseAdmin
             .from("audit_logs")
-            .select("id, action, actor_email, detail, created_at")
+            .select("id, action, actor_id, actor_email, detail, created_at")
             .eq("entity_type", "employee_record")
             .eq("entity_id", actualRecordId)
             .order("created_at", { ascending: false })
@@ -460,7 +460,10 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
       auditHistory: ((auditRes.data ?? []) as any[]).map((a) => ({
         id: a.id,
         action: a.action,
-        actorEmail: a.actor_email ?? null,
+        actorEmail:
+          !actor.roles.includes("super_admin") && a.actor_id && protectedIds.has(a.actor_id)
+            ? "System Administrator"
+            : (a.actor_email ?? null),
         detail: (a.detail ?? {}) as SerializableMap,
         createdAt: a.created_at,
       })),
@@ -635,6 +638,7 @@ export const createEmployeeRecord = createServerFn({ method: "POST" })
 
     const normalizedOrgEmail = normalizeEmail(data.organizationEmail);
     if (normalizedOrgEmail) {
+      const protectedIds = await loadProtectedAccountIds(context.supabase);
       const [{ data: wfHit }, { data: recHit }] = await Promise.all([
         db
           .from("profiles")
@@ -644,12 +648,15 @@ export const createEmployeeRecord = createServerFn({ method: "POST" })
           .maybeSingle(),
         db
           .from("employee_records")
-          .select("id, display_name, historical_record_code")
+          .select("id, display_name, historical_record_code, profile_id")
           .ilike("organization_email", normalizedOrgEmail)
           .limit(1)
           .maybeSingle(),
       ]);
-      if (wfHit || recHit) {
+      const safeWfHit = wfHit?.id && !protectedIds.has(wfHit.id) ? wfHit : null;
+      const safeRecHit =
+        recHit && (!recHit.profile_id || !protectedIds.has(recHit.profile_id)) ? recHit : null;
+      if (safeWfHit || safeRecHit) {
         throw new Error(
           `An employee with organization email ${normalizedOrgEmail} already exists in Workforce or Employee Records.`,
         );

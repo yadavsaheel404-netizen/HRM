@@ -4,24 +4,53 @@ import {
   TASK_UNIT_LABELS,
   optionsOf,
 } from "@/lib/enums";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useSuspenseQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { FolderKanban, Plus, Search } from "lucide-react";
+import {
+  CheckCircle2,
+  ExternalLink,
+  FolderKanban,
+  MoreVertical,
+  PauseCircle,
+  Pencil,
+  PlayCircle,
+  Plus,
+  RotateCcw,
+  Search,
+  Trash2,
+} from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { actorQueryOptions, useActor } from "@/hooks/use-actor";
 import { errorToAccessScreen } from "@/components/access-denied";
-import { createProject, listProjects } from "@/lib/projects.functions";
+import {
+  createProject,
+  listProjects,
+  putProjectOnHold,
+  reactivateProject,
+} from "@/lib/projects.functions";
 import { describeUnknownError } from "@/lib/describe-error";
 import { getOrgReference } from "@/lib/workforce.functions";
 import { projectUsesProductionTargets, WORK_TYPE_LABELS, WORK_TYPES } from "@/lib/work-type";
+import {
+  CompleteProjectDialog,
+  DeleteProjectDialog,
+  ReopenProjectDialog,
+} from "@/components/projects/project-lifecycle-dialogs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Select,
   SelectContent,
@@ -69,6 +98,7 @@ function projectStatusVariant(
 
 function ProjectsPage() {
   const actor = useActor();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const canManage = actor.can("projects:manage:all") || actor.can("projects:manage:team");
   const { data: projects } = useSuspenseQuery({
@@ -84,6 +114,49 @@ function ProjectsPage() {
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [completeTarget, setCompleteTarget] = useState<{
+    id: string;
+    code: string;
+    name: string;
+    status: string;
+  } | null>(null);
+  const [reopenTarget, setReopenTarget] = useState<{
+    id: string;
+    code: string;
+    name: string;
+    status: string;
+  } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    id: string;
+    code: string;
+    name: string;
+    status: string;
+  } | null>(null);
+
+  async function refreshProjects() {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["projects"] }),
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
+    ]);
+  }
+
+  async function handleHoldOrActivate(project: { id: string; name: string; status: string }) {
+    setBusy(true);
+    try {
+      if (project.status === "on_hold" || project.status === "draft") {
+        await reactivateProject({ data: { projectId: project.id } });
+        toast.success(`Project "${project.name}" is now active.`);
+      } else {
+        await putProjectOnHold({ data: { projectId: project.id } });
+        toast.success(`Project "${project.name}" placed on hold.`);
+      }
+      await refreshProjects();
+    } catch (error) {
+      toast.error(describeUnknownError(error));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const filteredProjects = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -377,46 +450,139 @@ function ProjectsPage() {
       ) : (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {filteredProjects.map((project) => {
+            const isClosed = project.status === "completed" || project.status === "archived";
             const req = Math.max(project.required_headcount ?? 0, 1);
-            const capacityPct = Math.min(100, Math.round((project.allocated_count / req) * 100));
+            const headcountFillPct = isClosed
+              ? 0
+              : Math.min(100, Math.round((project.allocated_count / req) * 100));
             return (
-              <Link
+              <Card
                 key={project.id}
-                to="/projects/$projectId"
-                params={{ projectId: project.id }}
-                className="block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="relative flex h-full flex-col transition-colors hover:border-primary/40"
               >
-                <Card className="h-full transition-colors hover:border-primary/40">
-                  <CardHeader className="pb-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <CardTitle className="truncate text-base">{project.name}</CardTitle>
-                        <CardDescription className="truncate">
-                          {project.code}
-                          {project.client_name ? ` · ${project.client_name}` : ""}
-                        </CardDescription>
-                      </div>
-                      <Badge variant={projectStatusVariant(project.status)} className="shrink-0 capitalize">
+                <CardHeader className="pb-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <Link
+                      to="/projects/$projectId"
+                      params={{ projectId: project.id }}
+                      className="min-w-0 flex-1 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <CardTitle className="truncate text-base hover:text-primary">
+                        {project.name}
+                      </CardTitle>
+                      <CardDescription className="truncate">
+                        {project.code}
+                        {project.client_name ? ` · ${project.client_name}` : ""}
+                      </CardDescription>
+                    </Link>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Badge variant={projectStatusVariant(project.status)} className="capitalize">
                         {project.status.replace("_", " ")}
                       </Badge>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-7 text-muted-foreground hover:text-foreground"
+                            aria-label={`Actions for ${project.name}`}
+                          >
+                            <MoreVertical className="size-4" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-48">
+                          <DropdownMenuItem
+                            onSelect={() =>
+                              navigate({
+                                to: "/projects/$projectId",
+                                params: { projectId: project.id },
+                              })
+                            }
+                          >
+                            <ExternalLink className="mr-2 size-3.5" /> Open Project
+                          </DropdownMenuItem>
+                          {project.can_manage ? (
+                            <DropdownMenuItem
+                              onSelect={() =>
+                                navigate({
+                                  to: "/projects/$projectId",
+                                  params: { projectId: project.id },
+                                  search: { edit: "1" } as any,
+                                })
+                              }
+                            >
+                              <Pencil className="mr-2 size-3.5" /> Edit Project
+                            </DropdownMenuItem>
+                          ) : null}
+                          {project.can_manage && !isClosed ? (
+                            <DropdownMenuItem onSelect={() => setCompleteTarget(project)}>
+                              <CheckCircle2 className="mr-2 size-3.5" /> Complete Project
+                            </DropdownMenuItem>
+                          ) : null}
+                          {project.can_manage && project.status === "active" ? (
+                            <DropdownMenuItem
+                              disabled={busy}
+                              onSelect={() => handleHoldOrActivate(project)}
+                            >
+                              <PauseCircle className="mr-2 size-3.5" /> Put On Hold / Deactivate
+                            </DropdownMenuItem>
+                          ) : null}
+                          {project.can_manage &&
+                          (project.status === "on_hold" || project.status === "draft") ? (
+                            <DropdownMenuItem
+                              disabled={busy}
+                              onSelect={() => handleHoldOrActivate(project)}
+                            >
+                              <PlayCircle className="mr-2 size-3.5" /> Reactivate
+                            </DropdownMenuItem>
+                          ) : null}
+                          {project.can_manage && isClosed ? (
+                            <DropdownMenuItem onSelect={() => setReopenTarget(project)}>
+                              <RotateCcw className="mr-2 size-3.5" /> Reopen Project
+                            </DropdownMenuItem>
+                          ) : null}
+                          {project.can_delete ? (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                className="text-destructive focus:text-destructive"
+                                onSelect={() => setDeleteTarget(project)}
+                              >
+                                <Trash2 className="mr-2 size-3.5" /> Delete Project
+                              </DropdownMenuItem>
+                            </>
+                          ) : null}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
-                  </CardHeader>
+                  </div>
+                </CardHeader>
+                <Link
+                  to="/projects/$projectId"
+                  params={{ projectId: project.id }}
+                  className="flex-1 rounded-b-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
                   <CardContent className="space-y-2 text-sm text-muted-foreground">
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-xs">
-                        <span>Staffed</span>
+                        <span>{isClosed ? "Historical staffing" : "Staffed"}</span>
                         <span className="font-medium text-foreground tabular-nums">
-                          {project.allocated_count}/{project.required_headcount}
+                          {isClosed
+                            ? `${project.historical_allocated_count} closed`
+                            : `${project.allocated_count}/${project.required_headcount}`}
                         </span>
                       </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full rounded-full bg-primary transition-all"
-                          style={{ width: `${capacityPct}%` }}
-                        />
-                      </div>
+                      {!isClosed ? (
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className="h-full rounded-full bg-primary transition-all"
+                            style={{ width: `${headcountFillPct}%` }}
+                          />
+                        </div>
+                      ) : null}
                     </div>
-                    {project.daily_task_target ? (
+                    {!isClosed && project.daily_task_target ? (
                       <p className="text-xs">
                         Daily target{" "}
                         <span className="font-medium text-foreground tabular-nums">
@@ -424,18 +590,43 @@ function ProjectsPage() {
                         </span>
                       </p>
                     ) : null}
-                    {project.pending_ack_count > 0 ? (
+                    {!isClosed && project.pending_ack_count > 0 ? (
                       <p className="text-xs font-medium text-warning">
                         {project.pending_ack_count} awaiting acknowledgment
                       </p>
                     ) : null}
                   </CardContent>
-                </Card>
-              </Link>
+                </Link>
+              </Card>
             );
           })}
         </div>
       )}
+
+      <CompleteProjectDialog
+        project={completeTarget}
+        open={Boolean(completeTarget)}
+        onOpenChange={(v) => {
+          if (!v) setCompleteTarget(null);
+        }}
+        onCompleted={refreshProjects}
+      />
+      <ReopenProjectDialog
+        project={reopenTarget}
+        open={Boolean(reopenTarget)}
+        onOpenChange={(v) => {
+          if (!v) setReopenTarget(null);
+        }}
+        onReopened={refreshProjects}
+      />
+      <DeleteProjectDialog
+        project={deleteTarget}
+        open={Boolean(deleteTarget)}
+        onOpenChange={(v) => {
+          if (!v) setDeleteTarget(null);
+        }}
+        onDeleted={refreshProjects}
+      />
     </AppShell>
   );
 }

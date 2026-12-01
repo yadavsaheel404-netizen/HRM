@@ -97,8 +97,10 @@ function MyProjectsPage() {
               task_unit?: string;
               work_mode?: string;
               shift?: string | null;
+              status?: string | null;
             } | null;
             const acknowledged = Boolean(a.acknowledged_at);
+            const projectIsActive = project?.status === "active";
             return (
               <Card key={a.id} data-focus-id={a.id} data-testid="assignment-card">
                 <CardHeader className="pb-3">
@@ -119,10 +121,12 @@ function MyProjectsPage() {
                 </CardHeader>
                 <CardContent className="space-y-3 text-sm">
                   <div className="grid grid-cols-2 gap-y-1.5 text-muted-foreground">
+                    <span>Project status</span>
+                    <span className="text-right font-medium capitalize text-foreground">
+                      {(project?.status ?? "active").replace("_", " ")}
+                    </span>
                     <span>Role</span>
                     <span className="text-right font-medium text-foreground">{a.role_in_project ?? "—"}</span>
-                    <span>Allocation</span>
-                    <span className="text-right font-medium text-foreground tabular-nums">{a.allocation_pct}%</span>
                     <span>Hours / day</span>
                     <span className="text-right font-medium text-foreground tabular-nums">{a.hours_per_day}</span>
                     <span>Daily target</span>
@@ -150,7 +154,7 @@ function MyProjectsPage() {
                         IST
                       </span>
                     </p>
-                  ) : canAcknowledge ? (
+                  ) : canAcknowledge && projectIsActive ? (
                     <div className="space-y-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3">
                       <p className="text-xs text-amber-900 dark:text-amber-200">
                         Confirm you have read the targets above. This records a timestamped

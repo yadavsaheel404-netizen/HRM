@@ -33,7 +33,10 @@ export type BreakComplianceStatus =
 
 export type BreakSummaryItem = {
   id: string;
-  category: "lunch" | "short_break" | "personal";
+  category: "lunch" | "short_break" | "personal" | string;
+  policyName?: string | null | undefined;
+  policySeriesId?: string | null | undefined;
+  scheduledWindowLabel?: string | null | undefined;
   startedAt: string;
   endedAt: string | null;
   expectedEndAt: string | null;
@@ -137,6 +140,11 @@ export function evaluateBreakCompliance(
     overtime_seconds?: number | null;
     return_status?: string | null;
     is_legacy?: boolean | null;
+    break_policy_name?: string | null;
+    break_policy_series_id?: string | null;
+    scheduled_start_at?: string | null;
+    scheduled_end_at?: string | null;
+    note?: string | null;
     break_requests?: {
       requested_minutes: number;
       approved_minutes: number | null;
@@ -150,6 +158,7 @@ export function evaluateBreakCompliance(
   breakStatus: BreakComplianceStatus;
   lunchBreak: BreakSummaryItem | null;
   shortBreak: BreakSummaryItem | null;
+  scheduledBreaksTaken: BreakSummaryItem[];
   personalizedBreaks: BreakSummaryItem[];
   totalBreakOvertimeMinutes: number;
   openBreak: BreakSummaryItem | null;
@@ -160,6 +169,7 @@ export function evaluateBreakCompliance(
 
   let lunchBreak: BreakSummaryItem | null = null;
   let shortBreak: BreakSummaryItem | null = null;
+  const scheduledBreaksTaken: BreakSummaryItem[] = [];
   const personalizedBreaks: BreakSummaryItem[] = [];
 
   for (const b of breaks) {
@@ -170,18 +180,23 @@ export function evaluateBreakCompliance(
     let expectedEndMs: number;
     let allowedMinutes: number;
 
-    if (b.category === "lunch") {
-      allowedMinutes = LUNCH_WINDOW.durationMinutes;
+    if (b.category === "personal") {
+      allowedMinutes = b.allowed_minutes || b.break_requests?.approved_minutes || 30;
+      expectedEndMs = b.expected_end_at
+        ? new Date(b.expected_end_at).getTime()
+        : sMs + allowedMinutes * 60_000;
+    } else if (b.category === "lunch") {
+      allowedMinutes = b.allowed_minutes || LUNCH_WINDOW.durationMinutes;
       expectedEndMs = b.expected_end_at
         ? new Date(b.expected_end_at).getTime()
         : new Date(`${workDate}T14:30:00+05:30`).getTime();
     } else if (b.category === "short_break") {
-      allowedMinutes = SHORT_BREAK_WINDOW.durationMinutes;
+      allowedMinutes = b.allowed_minutes || SHORT_BREAK_WINDOW.durationMinutes;
       expectedEndMs = b.expected_end_at
         ? new Date(b.expected_end_at).getTime()
         : new Date(`${workDate}T17:00:00+05:30`).getTime();
     } else {
-      allowedMinutes = b.allowed_minutes || b.break_requests?.approved_minutes || 30;
+      allowedMinutes = b.allowed_minutes || 15;
       expectedEndMs = b.expected_end_at
         ? new Date(b.expected_end_at).getTime()
         : sMs + allowedMinutes * 60_000;
@@ -201,7 +216,6 @@ export function evaluateBreakCompliance(
         returnStatus = "on_time";
       }
     } else {
-      // Active break
       if (nowMs > expectedEndMs) {
         returnStatus = "overdue";
         overtimeMinutes = Math.ceil((nowMs - expectedEndMs) / 60_000);
@@ -214,7 +228,9 @@ export function evaluateBreakCompliance(
 
     const item: BreakSummaryItem = {
       id: b.id,
-      category: b.category as any,
+      category: b.category,
+      policyName: b.break_policy_name ?? null,
+      policySeriesId: b.break_policy_series_id ?? null,
       startedAt: b.started_at,
       endedAt: b.ended_at,
       expectedEndAt: b.expected_end_at || new Date(expectedEndMs).toISOString(),
@@ -223,7 +239,7 @@ export function evaluateBreakCompliance(
       overtimeMinutes,
       returnStatus,
       approvedMinutes: b.break_requests?.approved_minutes,
-      reason: b.break_requests?.reason,
+      reason: b.break_requests?.reason ?? (b.category === "personal" ? b.note : null),
       decisionStatus: b.break_requests?.status,
       isLegacy: Boolean(b.is_legacy),
     };
@@ -232,16 +248,15 @@ export function evaluateBreakCompliance(
       openBreak = item;
     }
 
-    if (b.category === "lunch" && !lunchBreak) {
-      lunchBreak = item;
-    } else if (b.category === "short_break" && !shortBreak) {
-      shortBreak = item;
-    } else {
+    if (b.category === "personal") {
       personalizedBreaks.push(item);
+    } else {
+      scheduledBreaksTaken.push(item);
+      if (b.category === "lunch" && !lunchBreak) lunchBreak = item;
+      else if (b.category === "short_break" && !shortBreak) shortBreak = item;
     }
   }
 
-  // Derive high-level break status
   let breakStatus: BreakComplianceStatus = "not_started";
 
   if (openBreak) {
@@ -249,14 +264,14 @@ export function evaluateBreakCompliance(
       breakStatus = "overdue";
     } else if (openBreak.category === "lunch") {
       breakStatus = "on_lunch";
-    } else if (openBreak.category === "short_break") {
-      breakStatus = "on_short_break";
-    } else {
+    } else if (openBreak.category === "personal") {
       breakStatus = "on_personalized_break";
+    } else {
+      breakStatus = "on_short_break";
     }
   } else if (breaks.length > 0) {
-    const hasLate = [lunchBreak, shortBreak, ...personalizedBreaks].some(
-      (b) => b && b.returnStatus === "late_return",
+    const hasLate = [...scheduledBreaksTaken, ...personalizedBreaks].some(
+      (b) => b.returnStatus === "late_return",
     );
     breakStatus = hasLate ? "late_return" : "completed_on_time";
   }
@@ -265,6 +280,7 @@ export function evaluateBreakCompliance(
     breakStatus,
     lunchBreak,
     shortBreak,
+    scheduledBreaksTaken,
     personalizedBreaks,
     totalBreakOvertimeMinutes,
     openBreak,
@@ -315,7 +331,21 @@ export function buildAttendanceTimeline(params: {
   for (const b of params.breaks) {
     const isLunch = b.category === "lunch";
     const isShort = b.category === "short_break";
-    const label = isLunch ? "Lunch Break" : isShort ? "Short Break" : "Personalized Break";
+    const isPersonal = b.category === "personal";
+    const label =
+      b.policyName?.trim() ||
+      (isLunch
+        ? "Lunch Break"
+        : isShort
+          ? "Short Break"
+          : isPersonal
+            ? "Personalized Break"
+            : b.category.replace(/_/g, " "));
+    const timelineType: AttendanceTimelineEvent["type"] = isLunch
+      ? "lunch"
+      : isPersonal
+        ? "personal_break"
+        : "short_break";
 
     events.push({
       id: `${b.id}-start`,
@@ -325,7 +355,7 @@ export function buildAttendanceTimeline(params: {
       subtitle: b.expectedEndAt
         ? `Scheduled Return: ${timeFmt(b.expectedEndAt)} IST`
         : undefined,
-      type: isLunch ? "lunch" : isShort ? "short_break" : "personal_break",
+      type: timelineType,
       status: "normal",
       badgeText: `${b.allowedMinutes}m Allowed`,
     });
@@ -340,7 +370,7 @@ export function buildAttendanceTimeline(params: {
         subtitle: isLate
           ? `Returned late by ${b.overtimeMinutes} mins (Duration: ${b.durationMinutes}m)`
           : `Returned on time (Duration: ${b.durationMinutes}m)`,
-        type: isLunch ? "lunch" : isShort ? "short_break" : "personal_break",
+        type: timelineType,
         status: isLate ? "late" : "on_time",
         badgeText: isLate ? `Overrun +${b.overtimeMinutes}m` : "On Time",
         overtimeText: isLate ? `${b.overtimeMinutes}m overtime` : undefined,
@@ -355,8 +385,8 @@ export function buildAttendanceTimeline(params: {
         title: `${label} in Progress`,
         subtitle: isOverdue
           ? `Overdue by ${b.overtimeMinutes} mins! Expected return was ${b.expectedEndAt ? timeFmt(b.expectedEndAt) : "earlier"}`
-          : `Expected return: ${b.expectedEndAt ? timeFmt(b.expectedEndAt) : "2:30 PM IST"}`,
-        type: isLunch ? "lunch" : isShort ? "short_break" : "personal_break",
+          : `Expected return: ${b.expectedEndAt ? timeFmt(b.expectedEndAt) : "scheduled end"}`,
+        type: timelineType,
         status: isOverdue ? "overdue" : "active",
         badgeText: isOverdue ? `Overdue (+${b.overtimeMinutes}m)` : "Active Break",
       });

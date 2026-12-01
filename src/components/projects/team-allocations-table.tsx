@@ -69,7 +69,6 @@ export type ProjectAllocationItem = {
   start_date: string | null;
   end_date: string | null;
   hours_per_day: number | null;
-  allocation_pct: number | null;
   daily_task_target: number | null;
   quality_target_pct: number | null;
   max_rejection_rate_pct: number | null;
@@ -128,7 +127,6 @@ export function TeamAllocationsTable({
   const [editForm, setEditForm] = useState<{
     roleInProject: string;
     reportingLeadId: string;
-    allocationPct: number;
     hoursPerDay: number;
     startDate: string;
     endDate: string;
@@ -138,7 +136,6 @@ export function TeamAllocationsTable({
   }>({
     roleInProject: "",
     reportingLeadId: "",
-    allocationPct: 100,
     hoursPerDay: 8,
     startDate: "",
     endDate: "",
@@ -211,7 +208,6 @@ export function TeamAllocationsTable({
     setEditForm({
       roleInProject: item.role_in_project ?? "",
       reportingLeadId: item.reporting_lead_id ?? "",
-      allocationPct: Number(item.allocation_pct) || 100,
       hoursPerDay: Number(item.hours_per_day) || 8,
       startDate: item.start_date ?? "",
       endDate: item.end_date ?? "",
@@ -230,14 +226,12 @@ export function TeamAllocationsTable({
           id: editItem.id,
           roleInProject: editForm.roleInProject.trim() || null,
           reportingLeadId: editForm.reportingLeadId || null,
-          allocationPct: editForm.allocationPct,
           hoursPerDay: editForm.hoursPerDay,
           startDate: editForm.startDate || null,
           endDate: editForm.endDate || null,
           dailyTaskTarget: editForm.dailyTaskTarget ? Number(editForm.dailyTaskTarget) : null,
           qualityTargetPct: editForm.qualityTargetPct ? Number(editForm.qualityTargetPct) : null,
           maxRejectionRatePct: editForm.maxRejectionRatePct ? Number(editForm.maxRejectionRatePct) : null,
-          overAllocationOverride: true,
         },
       });
       toast.success("Allocation updated successfully.");
@@ -275,7 +269,6 @@ export function TeamAllocationsTable({
         "Work Type": a.person?.work_type ? WORK_TYPE_LABELS[a.person.work_type as WorkType] ?? a.person.work_type : "Unclassified",
         "Project Role": a.role_in_project ?? "General Member",
         "Project Reporting Lead": a.reportingLead?.full_name ?? "—",
-        "Allocation %": a.allocation_pct ?? 100,
         "Hours / Day": a.hours_per_day ?? 8,
         "Daily Target": a.daily_task_target ?? "—",
         "Start Date": a.start_date ?? "—",
@@ -443,7 +436,6 @@ export function TeamAllocationsTable({
                     <TableHead>Work Type</TableHead>
                     <TableHead>Project Role</TableHead>
                     <TableHead>Project Lead</TableHead>
-                    <TableHead className="text-right">Alloc %</TableHead>
                     <TableHead className="text-right">Hrs / Day</TableHead>
                     <TableHead>Acknowledgment</TableHead>
                     <TableHead className="text-right">Actions</TableHead>
@@ -499,10 +491,6 @@ export function TeamAllocationsTable({
 
                         <TableCell className="text-xs text-muted-foreground">
                           {a.reportingLead?.full_name || "—"}
-                        </TableCell>
-
-                        <TableCell className="text-right font-mono text-xs tabular-nums">
-                          {a.allocation_pct}%
                         </TableCell>
 
                         <TableCell className="text-right font-mono text-xs tabular-nums">
@@ -576,7 +564,7 @@ export function TeamAllocationsTable({
           <DialogHeader>
             <DialogTitle>Edit Team Allocation</DialogTitle>
             <DialogDescription>
-              Update project role, reporting lead, capacity and dates for{" "}
+              Update project role, reporting lead, scheduled hours and dates for{" "}
               <span className="font-semibold text-foreground">{editItem?.person?.full_name}</span>.
             </DialogDescription>
           </DialogHeader>
@@ -624,18 +612,6 @@ export function TeamAllocationsTable({
             </div>
 
             <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label className="text-xs">Allocation %</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={editForm.allocationPct}
-                  onChange={(e) => setEditForm({ ...editForm, allocationPct: Number(e.target.value) || 100 })}
-                  className="h-8 text-xs"
-                />
-              </div>
-
               <div className="space-y-1.5">
                 <Label className="text-xs">Hours / Day</Label>
                 <Input

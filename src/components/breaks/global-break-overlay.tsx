@@ -89,9 +89,9 @@ export function GlobalBreakOverlay({
     };
   }, [activeBreak, nowDate]);
 
-  // Audio alert on overtime
+  // Audio alert on overtime (respects policy alert_enabled setting)
   useEffect(() => {
-    if (stats.isOvertime) {
+    if (stats.isOvertime && activeBreak.alert_enabled !== false) {
       if (!alarmMuted) {
         startOvertimeAlarm();
       }
@@ -101,7 +101,7 @@ export function GlobalBreakOverlay({
     return () => {
       stopOvertimeAlarm();
     };
-  }, [stats.isOvertime, alarmMuted]);
+  }, [stats.isOvertime, alarmMuted, activeBreak.alert_enabled]);
 
   const handleToggleMute = () => {
     const next = toggleAlarmMute();
@@ -137,23 +137,34 @@ export function GlobalBreakOverlay({
     navigate({ to: "/auth" });
   };
 
-  // Schedule return label
+  // Dynamic scheduled return label derived from persisted expected_end_at
   const returnScheduleLabel = useMemo(() => {
-    if (activeBreak.category === "lunch") {
-      return "Scheduled return: 2:30 PM IST";
+    if (!activeBreak.expected_end_at) {
+      return "Return when completed";
     }
-    if (activeBreak.category === "short_break") {
-      return "Scheduled return: 5:00 PM IST";
+    const d = new Date(activeBreak.expected_end_at);
+    if (isNaN(d.getTime())) {
+      return "Return when completed";
     }
-    return `Scheduled return: ${formatTimeWithSecondsIst(activeBreak.expected_end_at)}`;
-  }, [activeBreak]);
+    const formatted = new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }).format(d);
+    return `Scheduled return: ${formatted} IST`;
+  }, [activeBreak.expected_end_at]);
 
-  // Break Title
+  // Dynamic break title using snapshotted break policy name when present
   const breakTitle = useMemo(() => {
+    if (activeBreak.break_policy_name?.trim()) {
+      return activeBreak.break_policy_name.trim().toUpperCase();
+    }
     if (activeBreak.category === "lunch") return "LUNCH BREAK";
     if (activeBreak.category === "short_break") return "SHORT BREAK";
-    return "PERSONALIZED BREAK";
-  }, [activeBreak.category]);
+    if (activeBreak.category === "personal") return "PERSONALIZED BREAK";
+    return activeBreak.category.replace(/_/g, " ").toUpperCase();
+  }, [activeBreak.break_policy_name, activeBreak.category]);
 
   // Formatted countdown string (MM:SS or HH:MM:SS)
   const formattedCountdown = useMemo(() => {

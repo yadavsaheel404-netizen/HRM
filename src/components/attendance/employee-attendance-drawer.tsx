@@ -443,120 +443,101 @@ export function EmployeeAttendanceDrawer({
               <div className="space-y-4">
                 <div>
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Standard & Personalized Daily Breaks
+                    Configured &amp; Personalized Daily Breaks
                   </h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    Strict break schedule: Lunch (1:30–2:30 PM), Short (4:45–5:00 PM), and HR-approved personal breaks.
+                    {row.configuredScheduledBreaks.length > 0
+                      ? `Scheduled breaks (${row.configuredScheduledBreaks.map((b) => `${b.name}: ${b.windowLabel}`).join(", ")}) plus HR-approved personalized breaks.`
+                      : "No scheduled company breaks are configured for this date. HR-approved personalized breaks remain available."}
                   </p>
                 </div>
 
-                {/* Lunch Break Card */}
-                <div className="rounded-lg border p-4 space-y-2 bg-card">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Coffee className="size-4 text-primary" />
-                      <h4 className="text-xs font-semibold text-foreground">Lunch Break</h4>
-                    </div>
-                    {row.lunchBreak ? (
-                      row.lunchBreak.returnStatus === "late_return" ? (
-                        <Badge variant="outline" className="border-amber-300 text-amber-700 bg-amber-50">
-                          Late Return (+{row.lunchBreak.overtimeMinutes}m)
-                        </Badge>
-                      ) : row.lunchBreak.returnStatus === "active" ? (
-                        <Badge variant="default" className="bg-blue-600">
-                          Currently Active
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="border-emerald-300 text-emerald-700 bg-emerald-50">
-                          Completed On Time
-                        </Badge>
-                      )
-                    ) : (
-                      <Badge variant="secondary" className="text-muted-foreground">
-                        Not Taken
-                      </Badge>
-                    )}
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    Policy window: 1:30 PM – 2:30 PM IST (Max return deadline 2:30 PM)
-                  </p>
-                  {row.lunchBreak && (
-                    <div className="grid grid-cols-3 gap-2 pt-2 border-t text-xs">
-                      <div>
-                        <span className="text-muted-foreground block">Started</span>
-                        <span className="font-medium text-foreground">
-                          {formatIstTime(row.lunchBreak.startedAt)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground block">Ended</span>
-                        <span className="font-medium text-foreground">
-                          {formatIstTime(row.lunchBreak.endedAt)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground block">Duration</span>
-                        <span className="font-medium text-foreground">
-                          {row.lunchBreak.durationMinutes} mins
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                {/* Dynamic Scheduled Break Cards */}
+                {(() => {
+                  const matchedIds = new Set<string>();
+                  const configuredCards = row.configuredScheduledBreaks.map((cfg) => {
+                    const log =
+                      row.scheduledBreaksTaken.find((b) =>
+                        b.policySeriesId ? b.policySeriesId === cfg.seriesId : b.category === cfg.category,
+                      ) ?? null;
+                    if (log) matchedIds.add(log.id);
+                    return { key: cfg.id, name: cfg.name, windowLabel: `Policy window: ${cfg.windowLabel} (Return deadline ${cfg.returnLabel})`, log };
+                  });
+                  const historicalExtras = row.scheduledBreaksTaken
+                    .filter((b) => !matchedIds.has(b.id))
+                    .map((b) => ({
+                      key: b.id,
+                      name: b.policyName || (b.category === "lunch" ? "Lunch Break" : b.category === "short_break" ? "Short Break" : b.category.replace(/_/g, " ")),
+                      windowLabel: `Allowed duration: ${b.allowedMinutes} mins`,
+                      log: b,
+                    }));
+                  const allScheduledCards = [...configuredCards, ...historicalExtras];
 
-                {/* Short Break Card */}
-                <div className="rounded-lg border p-4 space-y-2 bg-card">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Coffee className="size-4 text-primary" />
-                      <h4 className="text-xs font-semibold text-foreground">Short Break</h4>
+                  if (allScheduledCards.length === 0) {
+                    return (
+                      <div className="rounded-lg border border-dashed p-3.5 text-xs text-muted-foreground">
+                        No scheduled company breaks configured for {row.workDate}.
+                      </div>
+                    );
+                  }
+
+                  return allScheduledCards.map((card) => (
+                    <div key={card.key} className="rounded-lg border p-4 space-y-2 bg-card">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <Coffee className="size-4 text-primary" />
+                          <h4 className="text-xs font-semibold text-foreground">{card.name}</h4>
+                        </div>
+                        {card.log ? (
+                          card.log.returnStatus === "late_return" ? (
+                            <Badge variant="outline" className="border-amber-300 text-amber-700 bg-amber-50">
+                              Late Return (+{card.log.overtimeMinutes}m)
+                            </Badge>
+                          ) : card.log.returnStatus === "overdue" ? (
+                            <Badge variant="destructive">
+                              Overdue (+{card.log.overtimeMinutes}m)
+                            </Badge>
+                          ) : card.log.returnStatus === "active" ? (
+                            <Badge variant="default" className="bg-blue-600">
+                              Currently Active
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline" className="border-emerald-300 text-emerald-700 bg-emerald-50">
+                              Completed On Time
+                            </Badge>
+                          )
+                        ) : (
+                          <Badge variant="secondary" className="text-muted-foreground">
+                            Not Taken
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-xs text-muted-foreground">{card.windowLabel}</p>
+                      {card.log && (
+                        <div className="grid grid-cols-3 gap-2 pt-2 border-t text-xs">
+                          <div>
+                            <span className="text-muted-foreground block">Started</span>
+                            <span className="font-medium text-foreground">
+                              {formatIstTime(card.log.startedAt)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-muted-foreground block">Ended</span>
+                            <span className="font-medium text-foreground">
+                              {formatIstTime(card.log.endedAt)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-muted-foreground block">Duration</span>
+                            <span className="font-medium text-foreground">
+                              {card.log.durationMinutes} mins
+                            </span>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    {row.shortBreak ? (
-                      row.shortBreak.returnStatus === "late_return" ? (
-                        <Badge variant="outline" className="border-amber-300 text-amber-700 bg-amber-50">
-                          Late Return (+{row.shortBreak.overtimeMinutes}m)
-                        </Badge>
-                      ) : row.shortBreak.returnStatus === "active" ? (
-                        <Badge variant="default" className="bg-blue-600">
-                          Currently Active
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="border-emerald-300 text-emerald-700 bg-emerald-50">
-                          Completed On Time
-                        </Badge>
-                      )
-                    ) : (
-                      <Badge variant="secondary" className="text-muted-foreground">
-                        Not Taken
-                      </Badge>
-                    )}
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    Policy window: 4:45 PM – 5:00 PM IST (Max return deadline 5:00 PM)
-                  </p>
-                  {row.shortBreak && (
-                    <div className="grid grid-cols-3 gap-2 pt-2 border-t text-xs">
-                      <div>
-                        <span className="text-muted-foreground block">Started</span>
-                        <span className="font-medium text-foreground">
-                          {formatIstTime(row.shortBreak.startedAt)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground block">Ended</span>
-                        <span className="font-medium text-foreground">
-                          {formatIstTime(row.shortBreak.endedAt)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground block">Duration</span>
-                        <span className="font-medium text-foreground">
-                          {row.shortBreak.durationMinutes} mins
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                  ));
+                })()}
 
                 {/* Personalized Breaks List */}
                 <div className="space-y-3 pt-2">

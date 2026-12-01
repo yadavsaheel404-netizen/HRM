@@ -24,21 +24,23 @@ export async function loadStatus(supabase: Client, dayId: string): Promise<strin
   return (data as string) ?? "absent";
 }
 
-/** Active, acknowledged allocations the person may log work against today. */
+/** Active, acknowledged allocations on ACTIVE (non-completed/archived/deleted) projects today. */
 export async function loadWorkableAllocations(supabase: Client, userId: string) {
   const { data, error } = await supabase
     .from("project_allocations")
     .select(
-      "id, project_id, reporting_lead_id, hours_per_day, daily_task_target, quality_target_pct, max_rejection_rate_pct, status, acknowledged_at, start_date, end_date, projects(id, code, name, client_name, work_mode, task_unit, hourly_task_target, daily_task_target, quality_target_pct, max_rejection_rate_pct, project_lead_id)",
+      "id, project_id, reporting_lead_id, hours_per_day, daily_task_target, quality_target_pct, max_rejection_rate_pct, status, acknowledged_at, start_date, end_date, projects(id, code, name, status, client_name, work_mode, task_unit, hourly_task_target, daily_task_target, quality_target_pct, max_rejection_rate_pct, project_lead_id)",
     )
     .eq("user_id", userId)
     .eq("status", "active")
     .not("acknowledged_at", "is", null);
   if (error) throw error;
   const today = todayIso();
-  return (data ?? []).filter(
-    (a) => (a.start_date ?? today) <= today && (!a.end_date || a.end_date >= today),
-  );
+  return (data ?? []).filter((a) => {
+    const p = a.projects as { status?: string | null; deleted_at?: string | null } | null;
+    if (!p || p.status !== "active" || p.deleted_at) return false;
+    return (a.start_date ?? today) <= today && (!a.end_date || a.end_date >= today);
+  });
 }
 
 /**

@@ -82,11 +82,12 @@ async function resolveLeads(userIds: string[]): Promise<Map<string, string>> {
 
   const { data: allocations } = await supabaseAdmin
     .from("project_allocations")
-    .select("user_id, reporting_lead_id, projects(project_lead_id)")
+    .select("user_id, reporting_lead_id, projects(project_lead_id, status)")
     .in("user_id", userIds)
     .eq("status", "active");
   for (const row of allocations ?? []) {
-    const project = row.projects as { project_lead_id: string | null } | null;
+    const project = row.projects as { project_lead_id: string | null; status?: string | null } | null;
+    if (project?.status && project.status !== "active") continue;
     const lead = row.reporting_lead_id ?? project?.project_lead_id ?? null;
     if (lead && !leads.has(row.user_id)) leads.set(row.user_id, lead);
   }
@@ -173,6 +174,10 @@ export async function runAutomation(trigger: string): Promise<AutomationResult> 
       return resolved.effectiveKind === "holiday" || resolved.effectiveKind === "weekly_off";
     };
 
+    // ---- Exclude protected Super Admin accounts from automation flags & alerts ----
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const protectedIds = await loadProtectedAccountIds(supabaseAdmin);
+
     // ---- Live attendance days in the window. --------------------------
     const { data: days } = await supabaseAdmin
       .from("attendance_days")
@@ -183,7 +188,7 @@ export async function runAutomation(trigger: string): Promise<AutomationResult> 
       .gte("work_date", from)
       .lte("work_date", today)
       .limit(2000);
-    const liveDays = days ?? [];
+    const liveDays = (days ?? []).filter((d) => !protectedIds.has(d.user_id));
 
     // ---- Rule 1: no check-in by the cut-off (today only, in IST). ------
     const [cutH, cutM] = settings.no_checkin_cutoff.split(":").map(Number);
@@ -195,13 +200,16 @@ export async function runAutomation(trigger: string): Promise<AutomationResult> 
     if (cutoffPassed && !isOrgNonWorkingDate(today)) {
       const { data: expected } = await supabaseAdmin
         .from("project_allocations")
-        .select("user_id")
+        .select("user_id, projects!inner(status)")
         .eq("status", "active")
+        .eq("projects.status", "active")
         .not("acknowledged_at", "is", null)
         .lte("start_date", today)
         .or(`end_date.is.null,end_date.gte.${today}`)
         .limit(1000);
-      const expectedIds = [...new Set((expected ?? []).map((a) => a.user_id))];
+      const expectedIds = [...new Set((expected ?? []).map((a) => a.user_id))].filter(
+        (id) => !protectedIds.has(id),
+      );
 
       const checkedIn = new Set(
         liveDays.filter((d) => d.work_date === today && d.check_in_at).map((d) => d.user_id),

@@ -190,7 +190,7 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
         : supabase
             .from("project_allocations")
             .select(
-              "id, project_id, role_in_project, start_date, end_date, hours_per_day, allocation_pct, daily_task_target, quality_target_pct, max_rejection_rate_pct, status, acknowledged_at, projects(id, code, name, work_mode, task_unit, hourly_task_target, daily_task_target, status)",
+              "id, project_id, role_in_project, start_date, end_date, hours_per_day, daily_task_target, quality_target_pct, max_rejection_rate_pct, status, acknowledged_at, projects(id, code, name, work_mode, task_unit, hourly_task_target, daily_task_target, status)",
             )
             .eq("user_id", userId)
             .neq("status", "ended")
@@ -251,8 +251,9 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
       hasProjectScope
         ? supabase
             .from("project_allocations")
-            .select("id, project_id, user_id, allocation_pct, hours_per_day, status")
+            .select("id, project_id, user_id, hours_per_day, status, projects!inner(status)")
             .eq("status", "active")
+            .eq("projects.status", "active")
         : Promise.resolve({ data: [] as never[] }),
       actor.permissions.includes("documents:verify:all")
         ? supabase
@@ -332,7 +333,7 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
       actor.permissions.includes("audit:read:all")
         ? supabase
             .from("audit_logs")
-            .select("id, actor_email, action, entity_type, created_at")
+            .select("id, actor_id, actor_email, action, entity_type, created_at")
             .order("created_at", { ascending: false })
             .limit(8)
         : Promise.resolve({ data: [] as never[] }),
@@ -635,15 +636,17 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
       }
     }
 
-    // 5. Projects & Capacity metrics (strictly scoped)
-    const visibleProjects = projectsRes.rows.filter((p) =>
-      actor.permissions.includes("projects:read:all")
-        ? true
-        : supervisorScope.scopedProjectIds.has(p.id),
+    // 5. Projects & Staffing metrics (strictly scoped, active projects only for staffing, zero % cap)
+    const visibleProjects = projectsRes.rows.filter(
+      (p) =>
+        !p.deleted_at &&
+        (actor.permissions.includes("projects:read:all")
+          ? true
+          : supervisorScope.scopedProjectIds.has(p.id)),
     );
 
     const allocCountByProject = new Map<string, Set<string>>();
-    const allocPctByUser = new Map<string, number>();
+    const activeProjectCountByUser = new Map<string, Set<string>>();
     for (const a of activeAllocsRaw ?? []) {
       let set = allocCountByProject.get(a.project_id);
       if (!set) {
@@ -651,7 +654,12 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
         allocCountByProject.set(a.project_id, set);
       }
       set.add(a.user_id);
-      allocPctByUser.set(a.user_id, (allocPctByUser.get(a.user_id) ?? 0) + Number(a.allocation_pct ?? 0));
+      let userSet = activeProjectCountByUser.get(a.user_id);
+      if (!userSet) {
+        userSet = new Set();
+        activeProjectCountByUser.set(a.user_id, userSet);
+      }
+      userSet.add(a.project_id);
     }
 
     const projectMetricsByCode = new Map<
@@ -692,12 +700,9 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
     });
 
     let unallocatedActiveStaff = 0;
-    let overAllocatedStaff = 0;
     for (const p of activeScopedProfiles) {
       if (isExecutiveGovernanceOnly(rolesByUser.get(p.id) ?? [])) continue;
-      const pct = allocPctByUser.get(p.id) ?? 0;
-      if (pct === 0) unallocatedActiveStaff += 1;
-      if (pct > 100) overAllocatedStaff += 1;
+      if ((activeProjectCountByUser.get(p.id)?.size ?? 0) === 0) unallocatedActiveStaff += 1;
     }
 
     // 6. Team / Subordinate productivity rows (for Lead, Manager, Admin, Founder, Super Admin)
@@ -900,15 +905,23 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
       }
     }
 
-    // 8. Activity feeds (audit trail, personal review feedback, announcements & holidays)
-    const auditFeed: DashboardFeedItem[] = (auditLogsRaw ?? []).map((log) => ({
-      id: log.id,
-      kind: "audit",
-      title: log.action,
-      subtitle: `${log.actor_email ?? "System"} · ${log.entity_type}`,
-      timestamp: log.created_at,
-      tone: log.action.includes("password") || log.action.includes("role") ? "warning" : "neutral",
-    }));
+    // 8. Activity feeds (audit trail masked for protected actors, personal review feedback, announcements & holidays)
+    const isSuperAdminViewer = actor.roles.includes("super_admin");
+    const auditFeed: DashboardFeedItem[] = (auditLogsRaw ?? []).map((log) => {
+      const actorId = (log as { actor_id?: string | null }).actor_id ?? null;
+      const maskedEmail =
+        !isSuperAdminViewer && actorId && protectedIds.has(actorId)
+          ? "System Administrator"
+          : (log.actor_email ?? "System");
+      return {
+        id: log.id,
+        kind: "audit",
+        title: log.action,
+        subtitle: `${maskedEmail} · ${log.entity_type}`,
+        timestamp: log.created_at,
+        tone: log.action.includes("password") || log.action.includes("role") ? "warning" : "neutral",
+      };
+    });
 
     const personalFeedbackFeed: DashboardFeedItem[] = (myReviewEvents ?? []).map((ev) => ({
       id: ev.id,
@@ -1063,25 +1076,29 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
         openBlockersCount: myBlockersToday.filter((b) => b.status !== "resolved").length,
         eodStatus: myEodToday?.status ?? null,
         eodReviewNote: myEodToday?.review_note ?? null,
-        activeAllocations: (myAllocs ?? []).map((a) => {
-          const p = a.projects as {
-            code?: string;
-            name?: string;
-            work_mode?: string;
-            task_unit?: string;
-          } | null;
-          return {
-            id: a.id,
-            projectCode: p?.code ?? "—",
-            projectName: p?.name ?? "Project",
-            roleInProject: a.role_in_project,
-            workMode: p?.work_mode ?? "wfo",
-            taskUnit: p?.task_unit ?? "units",
-            dailyTarget: a.daily_task_target,
-            allocationPct: a.allocation_pct,
-            acknowledged: Boolean(a.acknowledged_at),
-          };
-        }),
+        activeAllocations: (myAllocs ?? [])
+          .filter((a) => {
+            const p = a.projects as { status?: string | null; deleted_at?: string | null } | null;
+            return Boolean(p && p.status !== "completed" && p.status !== "archived" && !p.deleted_at);
+          })
+          .map((a) => {
+            const p = a.projects as {
+              code?: string;
+              name?: string;
+              work_mode?: string;
+              task_unit?: string;
+            } | null;
+            return {
+              id: a.id,
+              projectCode: p?.code ?? "—",
+              projectName: p?.name ?? "Project",
+              roleInProject: a.role_in_project,
+              workMode: p?.work_mode ?? "wfo",
+              taskUnit: p?.task_unit ?? "units",
+              dailyTarget: a.daily_task_target,
+              acknowledged: Boolean(a.acknowledged_at),
+            };
+          }),
         unacknowledgedAllocsCount,
         recentRequests: myRequests ?? [],
         feedbackFeed: personalFeedbackFeed,
@@ -1117,7 +1134,7 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
         totalVisible: projectPortfolio.length,
         activeCount: projectPortfolio.filter((p) => p.status === "active").length,
         unallocatedActiveStaff,
-        overAllocatedStaff,
+        multiProjectStaff: [...activeProjectCountByUser.values()].filter((s) => s.size > 1).length,
         portfolio: projectPortfolio.slice(0, 12),
       },
       queues: {

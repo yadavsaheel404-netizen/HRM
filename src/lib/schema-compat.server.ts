@@ -23,6 +23,9 @@ export const BASE_PROJECT_SELECT =
 export const FULL_PROJECT_SELECT =
   "id, code, client_name, name, description, department_id, project_manager_id, start_date, end_date, project_lead_id, work_mode, shift, task_unit, hourly_task_target, daily_task_target, quality_target_pct, max_rejection_rate_pct, required_headcount, status, created_by, created_at";
 
+export const LIFECYCLE_PROJECT_SELECT =
+  `${FULL_PROJECT_SELECT}, completed_at, completed_by, effective_completion_date, completion_notes, reopened_at, reopened_by, reopen_reason, deleted_at, deleted_by, delete_reason, delete_mode`;
+
 export type SafeProjectRow = {
   id: string;
   code: string;
@@ -45,6 +48,17 @@ export type SafeProjectRow = {
   status: string;
   created_by: string | null;
   created_at: string;
+  completed_at?: string | null;
+  completed_by?: string | null;
+  effective_completion_date?: string | null;
+  completion_notes?: string | null;
+  reopened_at?: string | null;
+  reopened_by?: string | null;
+  reopen_reason?: string | null;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+  delete_reason?: string | null;
+  delete_mode?: string | null;
 };
 
 export function isMissingSchemaResourceError(error: unknown): boolean {
@@ -64,7 +78,27 @@ export function isMissingSchemaResourceError(error: unknown): boolean {
 export async function selectProjectsSafe(
   supabase: Client,
   projectId?: string,
-): Promise<{ rows: SafeProjectRow[]; hasScopedColumns: boolean }> {
+): Promise<{ rows: SafeProjectRow[]; hasScopedColumns: boolean; hasLifecycleColumns: boolean }> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const loose = supabase as unknown as import("@supabase/supabase-js").SupabaseClient<any>;
+  let lcQuery = loose
+    .from("projects")
+    .select(LIFECYCLE_PROJECT_SELECT)
+    .order("created_at", { ascending: false });
+  if (projectId) lcQuery = lcQuery.eq("id", projectId);
+
+  const lcRes = await lcQuery;
+  if (!lcRes.error) {
+    return {
+      rows: (lcRes.data ?? []) as SafeProjectRow[],
+      hasScopedColumns: true,
+      hasLifecycleColumns: true,
+    };
+  }
+  if (!isMissingSchemaResourceError(lcRes.error)) {
+    throw lcRes.error;
+  }
+
   let fullQuery = supabase
     .from("projects")
     .select(FULL_PROJECT_SELECT)
@@ -76,6 +110,7 @@ export async function selectProjectsSafe(
     return {
       rows: (fullRes.data ?? []) as SafeProjectRow[],
       hasScopedColumns: true,
+      hasLifecycleColumns: false,
     };
   }
 
@@ -99,6 +134,7 @@ export async function selectProjectsSafe(
       project_manager_id: null,
     })),
     hasScopedColumns: false,
+    hasLifecycleColumns: false,
   };
 }
 
@@ -188,11 +224,17 @@ export async function buildScopedOrgGraph(supabase: Client): Promise<{
     });
   }
 
+  const activeProjectIds = new Set(
+    projRes.rows
+      .filter((p) => p.status === "active" && !p.deleted_at)
+      .map((p) => p.id),
+  );
   const activeAllocationsByUser = new Map<
     string,
     { projectId: string; reportingLeadId: string | null }[]
   >();
   for (const a of allocations ?? []) {
+    if (!activeProjectIds.has(a.project_id)) continue;
     const list = activeAllocationsByUser.get(a.user_id) ?? [];
     list.push({ projectId: a.project_id, reportingLeadId: a.reporting_lead_id });
     activeAllocationsByUser.set(a.user_id, list);

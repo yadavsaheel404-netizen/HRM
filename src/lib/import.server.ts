@@ -33,15 +33,18 @@ type StagedRow = {
   metadata: Record<string, unknown>;
 };
 
-/** Resolves a create_new row to a profile that already exists for its email. */
+/** Resolves a create_new row to a profile that already exists for its email (excluding protected accounts). */
 async function resolveByEmail(email: string | null): Promise<string | null> {
   if (!email) return null;
+  const { loadProtectedAccountIds } = await import("./work-type.server");
+  const protectedIds = await loadProtectedAccountIds(supabaseAdmin);
   const { data } = await supabaseAdmin
     .from("profiles")
     .select("id")
     .or(`work_email.eq.${email},personal_email.eq.${email}`)
     .maybeSingle();
-  return data?.id ?? null;
+  if (!data?.id || protectedIds.has(data.id)) return null;
+  return data.id;
 }
 
 /**

@@ -1,35 +1,43 @@
-import { createFileRoute, Link, useSearch } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useSuspenseQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useState } from "react";
 import { toast } from "sonner";
-import { AlertTriangle, ArrowLeft, Pencil, UserPlus, Users } from "lucide-react";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  PauseCircle,
+  Pencil,
+  PlayCircle,
+  RotateCcw,
+  Trash2,
+  UserPlus,
+} from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { actorQueryOptions, useActor } from "@/hooks/use-actor";
 import { useNotificationFocus } from "@/hooks/use-notification-focus";
 import { errorToAccessScreen } from "@/components/access-denied";
 import { PROJECT_SHIFT_LABELS, optionsOf } from "@/lib/enums";
-import { getProject, updateProject } from "@/lib/projects.functions";
+import {
+  getProject,
+  putProjectOnHold,
+  reactivateProject,
+  updateProject,
+} from "@/lib/projects.functions";
 import { getAllocatableEmployees } from "@/lib/allocations.functions";
 import { getOrgReference } from "@/lib/workforce.functions";
 import { ProjectAllocationTabs } from "@/components/projects/project-allocation-tabs";
 import { TeamAllocationsTable } from "@/components/projects/team-allocations-table";
+import {
+  CompleteProjectDialog,
+  DeleteProjectDialog,
+  ReopenProjectDialog,
+} from "@/components/projects/project-lifecycle-dialogs";
 import {
   projectUsesProductionTargets,
   WORK_TYPE_LABELS,
   WORK_TYPES,
   workTypeLabel,
 } from "@/lib/work-type";
-import { todayIso } from "@/lib/timezone";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -75,27 +83,14 @@ export const Route = createFileRoute("/_authenticated/projects/$projectId")({
   errorComponent: ({ error }) => errorToAccessScreen(error),
 });
 
-type OverAllocation = {
-  usedPct: number;
-  newPct: number;
-  total: number;
-  conflicts: string[];
-};
-
-function parseOverAllocation(error: unknown): OverAllocation | null {
-  const message = error instanceof Error ? error.message : "";
-  const marker = message.indexOf("OVER_ALLOCATION::");
-  if (marker === -1) return null;
-  try {
-    return JSON.parse(message.slice(marker + "OVER_ALLOCATION::".length)) as OverAllocation;
-  } catch {
-    return null;
-  }
-}
-
 function ProjectDetailPage() {
   const { projectId } = Route.useParams();
-  const search = useSearch({ strict: false }) as { section?: string; allocationId?: string };
+  const navigate = useNavigate();
+  const search = useSearch({ strict: false }) as {
+    section?: string;
+    allocationId?: string;
+    edit?: string;
+  };
   const actor = useActor();
   const queryClient = useQueryClient();
   useNotificationFocus(
@@ -121,12 +116,16 @@ function ProjectDetailPage() {
         ),
     );
 
+  const isWorkable = data.project.status === "active";
+  const isStaffable = data.project.status === "active" || data.project.status === "draft";
+  const isClosed = data.project.status === "completed" || data.project.status === "archived";
+
   const canManageAllocations =
-    actor.can("allocations:manage:all") ||
-    (actor.can("allocations:manage:team") && isScopedManager);
-  const canManageProject =
-    actor.can("projects:manage:all") ||
-    (actor.can("projects:manage:team") && isScopedManager);
+    isStaffable &&
+    (actor.can("allocations:manage:all") ||
+      (actor.can("allocations:manage:team") && isScopedManager));
+  const canManageProject = data.canManageLifecycle;
+  const canDelete = data.canDelete;
 
   const { data: allocatableData } = useQuery({
     queryKey: ["allocatable-employees", projectId],
@@ -135,7 +134,10 @@ function ProjectDetailPage() {
   });
 
   const [open, setOpen] = useState(false);
-  const [editOpen, setEditOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(() => search.edit === "1");
+  const [completeOpen, setCompleteOpen] = useState(false);
+  const [reopenOpen, setReopenOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [editForm, setEditForm] = useState(() => ({
     name: data.project.name,
@@ -225,6 +227,33 @@ function ProjectDetailPage() {
     }
   }
 
+  async function refreshProjectViews() {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["project", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["projects"] }),
+      queryClient.invalidateQueries({ queryKey: ["allocatable-employees", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
+    ]);
+  }
+
+  async function handleHoldOrReactivate() {
+    setBusy(true);
+    try {
+      if (project.status === "on_hold" || project.status === "draft") {
+        await reactivateProject({ data: { projectId } });
+        toast.success(`Project "${project.name}" reactivated.`);
+      } else {
+        await putProjectOnHold({ data: { projectId } });
+        toast.success(`Project "${project.name}" placed on hold.`);
+      }
+      await refreshProjectViews();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not update project status.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <AppShell
       title={project.name}
@@ -238,9 +267,50 @@ function ProjectDetailPage() {
             </Link>
           </Button>
           {canManageProject ? (
-            <Button size="sm" variant="outline" onClick={() => setEditOpen((v) => !v)}>
-              <Pencil className="mr-1.5 size-3.5" />
-              {editOpen ? "Close edit" : "Edit project"}
+            <>
+              <Button size="sm" variant="outline" onClick={() => setEditOpen((v) => !v)}>
+                <Pencil className="mr-1.5 size-3.5" />
+                {editOpen ? "Close edit" : "Edit project"}
+              </Button>
+              {!isClosed ? (
+                <Button size="sm" variant="outline" onClick={() => setCompleteOpen(true)}>
+                  <CheckCircle2 className="mr-1.5 size-3.5" />
+                  Complete Project
+                </Button>
+              ) : (
+                <Button size="sm" variant="outline" onClick={() => setReopenOpen(true)}>
+                  <RotateCcw className="mr-1.5 size-3.5" />
+                  Reopen Project
+                </Button>
+              )}
+              {project.status === "active" ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={handleHoldOrReactivate}
+                >
+                  <PauseCircle className="mr-1.5 size-3.5" />
+                  Put On Hold
+                </Button>
+              ) : null}
+              {project.status === "on_hold" || project.status === "draft" ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={handleHoldOrReactivate}
+                >
+                  <PlayCircle className="mr-1.5 size-3.5" />
+                  Reactivate
+                </Button>
+              ) : null}
+            </>
+          ) : null}
+          {canDelete ? (
+            <Button size="sm" variant="outline" onClick={() => setDeleteOpen(true)}>
+              <Trash2 className="mr-1.5 size-3.5 text-destructive" />
+              Delete
             </Button>
           ) : null}
           {canManageAllocations ? (
@@ -253,6 +323,33 @@ function ProjectDetailPage() {
       }
     >
       <div className="space-y-6">
+        {isClosed ? (
+          <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-4 py-3 text-xs text-sky-900 dark:text-sky-200 flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <strong className="font-semibold">
+                {project.status === "completed" ? "Project Completed" : "Project Archived"}:
+              </strong>{" "}
+              New team allocations, allocation acknowledgments, hourly production logging, and new project targets
+              are closed. Existing historical records remain intact.
+              {project.effective_completion_date ? (
+                <span className="ml-1 font-mono">
+                  (Effective closure: {project.effective_completion_date})
+                </span>
+              ) : null}
+            </div>
+            {canManageProject ? (
+              <Button size="sm" variant="outline" onClick={() => setReopenOpen(true)}>
+                <RotateCcw className="mr-1.5 size-3.5" />
+                Reopen Project
+              </Button>
+            ) : null}
+          </div>
+        ) : !isWorkable ? (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+            <strong>{project.status === "on_hold" ? "Project On Hold" : "Draft Project"}:</strong>{" "}
+            Work logging is paused until the project is reactivated.
+          </div>
+        ) : null}
         <Card className="border-border/80 shadow-sm">
           <CardHeader className="pb-3">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -412,6 +509,7 @@ function ProjectDetailPage() {
                     <select
                       id="edit-proj-status"
                       className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                      disabled={isClosed}
                       value={editForm.status}
                       onChange={(e) =>
                         setEditForm({
@@ -428,8 +526,12 @@ function ProjectDetailPage() {
                       <option value="draft">Draft</option>
                       <option value="active">Active</option>
                       <option value="on_hold">On hold</option>
-                      <option value="completed">Completed</option>
-                      <option value="archived">Archived</option>
+                      {isClosed ? (
+                        <>
+                          <option value="completed">Completed (Use Reopen button)</option>
+                          <option value="archived">Archived (Use Reopen button)</option>
+                        </>
+                      ) : null}
                     </select>
                   </div>
                   <div className="space-y-1.5">
@@ -645,6 +747,29 @@ function ProjectDetailPage() {
             />
           </div>
       </div>
+
+      <CompleteProjectDialog
+        project={completeOpen ? project : null}
+        open={completeOpen}
+        onOpenChange={setCompleteOpen}
+        onCompleted={refreshProjectViews}
+      />
+      <ReopenProjectDialog
+        project={reopenOpen ? project : null}
+        open={reopenOpen}
+        onOpenChange={setReopenOpen}
+        onReopened={refreshProjectViews}
+      />
+      <DeleteProjectDialog
+        project={deleteOpen ? project : null}
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
+        onDeleted={async () => {
+          await queryClient.invalidateQueries({ queryKey: ["projects"] });
+          await queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+          await navigate({ to: "/projects" });
+        }}
+      />
     </AppShell>
   );
 }

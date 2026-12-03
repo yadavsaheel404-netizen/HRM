@@ -207,20 +207,10 @@ export function EmployeeAttendanceDrawer({
 
             {(row.leaveStatusLabel ||
               row.wfhStatusLabel ||
-              row.isManualOverride ||
               row.projectCodes?.length > 0 ||
               row.workModeSegments?.length > 1 ||
               row.projectWorkMinutes != null) && (
               <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                {row.isManualOverride ? (
-                  <Badge
-                    variant="outline"
-                    title={row.entrySourceLabel}
-                    className="border-neutral-300 bg-neutral-100 text-neutral-700 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 text-[10px]"
-                  >
-                    Edited
-                  </Badge>
-                ) : null}
                 {row.leaveStatusLabel ? (
                   <Badge variant="outline" className="border-sky-300 bg-sky-50/70 text-sky-800 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300 text-[10px]">
                     {row.leaveStatusLabel}

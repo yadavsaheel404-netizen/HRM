@@ -677,28 +677,6 @@ function MyDayPage() {
               </div>
             ) : (
               <div className="space-y-4">
-                {(day as { manualCorrectionMeta?: { isManualOverride: boolean; entrySourceLabel: string; manualCorrectedAt: string | null } | null }).manualCorrectionMeta?.isManualOverride ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
-                    <div className="space-y-0.5">
-                      <p className="font-semibold text-foreground">
-                        Source: {(day as any).manualCorrectionMeta.entrySourceLabel}
-                      </p>
-                      <p className="text-muted-foreground">
-                        Arrival: {day.arrival.label} · Recorded by authorized HR/Admin
-                        {(day as any).manualCorrectionMeta.manualCorrectedAt
-                          ? ` at ${timeOf((day as any).manualCorrectionMeta.manualCorrectedAt)} IST`
-                          : ""}
-                        .
-                      </p>
-                    </div>
-                    <Link
-                      to="/requests"
-                      className="text-[11px] font-medium text-primary underline underline-offset-2"
-                    >
-                      Need an adjustment?
-                    </Link>
-                  </div>
-                ) : null}
                 <div className={`grid gap-3 rounded-lg border border-border/70 bg-muted/20 p-3.5 text-xs ${canLogHourly || day.entries.length > 0 ? "grid-cols-2" : "grid-cols-2 sm:grid-cols-4"}`}>
                   <div>
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Checked In</span>

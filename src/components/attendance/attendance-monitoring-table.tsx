@@ -114,18 +114,10 @@ function renderArrivalBadge(row: OversightRow) {
   }
 }
 
-function renderStatusFlags(row: OversightRow, showEditedBadge = false) {
+function renderStatusFlags(row: OversightRow) {
   return (
     <div className="flex flex-wrap items-center gap-1">
       {renderArrivalBadge(row)}
-      {showEditedBadge && row.isManualOverride ? (
-        <span
-          title={row.entrySourceLabel}
-          className="inline-flex items-center rounded-full border border-neutral-300 bg-neutral-100 px-2 py-0.5 text-[10px] font-medium text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"
-        >
-          Edited
-        </span>
-      ) : null}
       {row.halfDayLeaveSession ? (
         <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300">
           Half-Day Leave ({row.halfDayLeaveSession === "first_half" ? "1st Half" : "2nd Half"})
@@ -264,7 +256,7 @@ export function AttendanceMonitoringTable({
                     </p>
                   </div>
                 </div>
-                {renderStatusFlags(row, canManualOverride)}
+                {renderStatusFlags(row)}
               </div>
 
               <div className="grid grid-cols-2 gap-2 mt-3 pt-3 border-t text-xs">
@@ -409,7 +401,7 @@ export function AttendanceMonitoringTable({
 
                     {/* Arrival Status */}
                     <td className="py-3 px-3">
-                      {renderStatusFlags(row, canManualOverride)}
+                      {renderStatusFlags(row)}
                     </td>
 
                     {/* Check-Out */}

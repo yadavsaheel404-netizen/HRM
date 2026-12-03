@@ -12,7 +12,15 @@ import {
   evaluateDynamicScheduledBreakEligibility,
   evaluateDynamicScheduledBreakWindow,
 } from "./breaks/break-policy";
+import { toScheduledBreakWindows } from "./breaks/break-policy";
 import { loadResolvedBreaksForEmployee } from "./breaks/break-policy.server";
+import {
+  isBreakInsideApprovedLeave,
+  resolveEffectiveDailySchedule,
+} from "./requests/half-day";
+import { loadApprovedRequestsForUserDate } from "./requests/requests-schema.server";
+import { loadShiftPolicies } from "./shift/shift-policy.server";
+import { resolveShiftPolicy } from "./shift/shift-policy";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 
 const admin = supabaseAdmin as any;
@@ -386,11 +394,12 @@ export const startBreakStrict = createServerFn({ method: "POST" })
       startedAt = now;
     } else {
       // 3B. Scheduled Break: resolve dynamically from break_policies
-      const { scheduledBreaks, schemaReady } = await loadResolvedBreaksForEmployee(
-        admin,
-        userId,
-        workDate,
-      );
+      const [{ scheduledBreaks, schemaReady }, { policies: shiftPolicies }, approvedReqsRes] =
+        await Promise.all([
+          loadResolvedBreaksForEmployee(admin, userId, workDate),
+          loadShiftPolicies(admin),
+          loadApprovedRequestsForUserDate(admin, userId, workDate),
+        ]);
       const policy =
         (data.policyId
           ? scheduledBreaks.find((p) => p.id === data.policyId || p.seriesId === data.policyId)
@@ -399,6 +408,23 @@ export const startBreakStrict = createServerFn({ method: "POST" })
 
       if (!policy) {
         throw new Error("This scheduled break is not configured or active for today.");
+      }
+
+      const shift = resolveShiftPolicy(shiftPolicies, workDate, userId);
+      const dailySchedule = resolveEffectiveDailySchedule(
+        shift,
+        toScheduledBreakWindows(scheduledBreaks).map((b) => ({
+          name: b.label,
+          category: b.kind,
+          startTime: `${String(Math.floor(b.startMinutes / 60)).padStart(2, "0")}:${String(b.startMinutes % 60).padStart(2, "0")}`,
+          endTime: `${String(Math.floor(b.endMinutes / 60)).padStart(2, "0")}:${String(b.endMinutes % 60).padStart(2, "0")}`,
+        })),
+        approvedReqsRes.rows,
+      );
+      if (isBreakInsideApprovedLeave(policy.startMinutes, policy.endMinutes, dailySchedule.leaveWindow)) {
+        throw new Error(
+          `${policy.name} falls inside your approved half-day leave session and is not scheduled for today.`,
+        );
       }
 
       const { data: existingToday } = await admin
@@ -650,7 +676,7 @@ export async function reconcileScheduledBreaksInternal(
   // 2. Fetch today's attendance day
   const { data: day } = await admin
     .from("attendance_days")
-    .select("id, check_in_at, check_out_at, status, exception_type")
+    .select("*")
     .eq("user_id", userId)
     .eq("work_date", workDate)
     .maybeSingle();
@@ -666,13 +692,35 @@ export async function reconcileScheduledBreaksInternal(
     return { activeBreak: null };
   }
 
-  // 3. Load dynamic configured breaks for this employee & workDate
-  const { scheduledBreaks, schemaReady } = await loadResolvedBreaksForEmployee(
-    admin,
-    userId,
-    workDate,
-  );
+  // Respect manual check-in corrections: do not retroactively force breaks scheduled before
+  // a manual override was recorded, so employees aren't ambushed by a retrospective full-screen overlay.
+  const manualCorrectedAtMs = day.manual_corrected_at
+    ? Date.parse(String(day.manual_corrected_at))
+    : NaN;
+
+  // 3. Load dynamic configured breaks, shift policy, and approved leave for this employee & workDate
+  const [{ scheduledBreaks, schemaReady }, { policies: shiftPolicies }, approvedReqsRes] =
+    await Promise.all([
+      loadResolvedBreaksForEmployee(admin, userId, workDate),
+      loadShiftPolicies(admin),
+      loadApprovedRequestsForUserDate(admin, userId, workDate),
+    ]);
   if (scheduledBreaks.length === 0) {
+    return { activeBreak: null };
+  }
+
+  const shift = resolveShiftPolicy(shiftPolicies, workDate, userId);
+  const dailySchedule = resolveEffectiveDailySchedule(
+    shift,
+    toScheduledBreakWindows(scheduledBreaks).map((b) => ({
+      name: b.label,
+      category: b.kind,
+      startTime: `${String(Math.floor(b.startMinutes / 60)).padStart(2, "0")}:${String(b.startMinutes % 60).padStart(2, "0")}`,
+      endTime: `${String(Math.floor(b.endMinutes / 60)).padStart(2, "0")}:${String(b.endMinutes % 60).padStart(2, "0")}`,
+    })),
+    approvedReqsRes.rows,
+  );
+  if (dailySchedule.hasFullDayLeave) {
     return { activeBreak: null };
   }
 
@@ -686,6 +734,9 @@ export async function reconcileScheduledBreaksInternal(
   const candidates = [...scheduledBreaks].sort((a, b) => b.startMinutes - a.startMinutes);
 
   for (const policy of candidates) {
+    if (isBreakInsideApprovedLeave(policy.startMinutes, policy.endMinutes, dailySchedule.leaveWindow)) {
+      continue;
+    }
     const alreadyTaken = (existingBreaks || []).some((b: any) =>
       schemaReady
         ? b.break_policy_series_id === policy.seriesId ||
@@ -703,6 +754,12 @@ export async function reconcileScheduledBreaksInternal(
       workDate,
     });
     if (!eligibility.eligible) continue;
+    if (
+      Number.isFinite(manualCorrectedAtMs) &&
+      Date.parse(eligibility.scheduledStartAtIso) < manualCorrectedAtMs
+    ) {
+      continue;
+    }
 
     const snapshotCols = schemaReady
       ? {

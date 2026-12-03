@@ -5,17 +5,27 @@ import {
   type BlockerCategoryValue,
   type BlockerSeverityValue,
 } from "@/lib/enums";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import {
+  requireSupabaseAuth,
+} from "@/integrations/supabase/auth-middleware";
+import {
+  GeofenceError,
+  classifyDeviceCategory,
   evaluateWfhAuthorization,
   evaluateWfoGeofence,
   requiresLocation,
+  serializeGeofenceError,
 } from "@/lib/geo";
+import {
+  formatEntrySourceLabel,
+  isManualOverrideSource,
+} from "./attendance/manual-attendance";
+import { recordGeofenceAttemptInternal } from "./attendance/manual-attendance.functions";
 import { requirePermission } from "./actor.server";
 import { writeAudit } from "./audit.server";
 import { loadActiveOffices } from "./locations.server";
 import { computeTargetAchievement, validateEodSubmission } from "./daily.server";
-import { evalCanReviewOrEscalateSafe } from "./schema-compat.server";
+import { evalCanReviewOrEscalateSafe, isMissingSchemaResourceError } from "./schema-compat.server";
 import { eodModeFor, evaluateAnnotationLogging, requiresAllocationForCheckIn } from "./work-type";
 import {
   assertCanLogAnnotationWork,
@@ -32,6 +42,13 @@ import {
   resolveWorkLead,
   todayIso,
 } from "./daily-queries.server";
+import {
+  evaluateWfhWindowAtTime,
+  resolveEffectiveDailySchedule,
+  type WorkModeSegment,
+} from "./requests/half-day";
+import { loadApprovedRequestsForUserDate } from "./requests/requests-schema.server";
+import { istMinuteOfInstant } from "./shift/shift-policy";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 
 export type CheckInInput = {
@@ -39,7 +56,13 @@ export type CheckInInput = {
   lateReason?: string | null;
   device?: Record<string, unknown> | null;
   /** Device reading, captured by the browser for on-site work modes. */
-  location?: { latitude: number; longitude: number; accuracy?: number | null } | null;
+  location?: {
+    latitude: number;
+    longitude: number;
+    accuracy?: number | null;
+    timestamp?: number | null;
+    readingAgeMs?: number | null;
+  } | null;
 };
 
 function aggregateAllocationTargets(
@@ -100,21 +123,35 @@ export const getMyDay = createServerFn({ method: "POST" })
         .map((a) => a.allocationId),
     };
 
-    // Effective shift + scheduled breaks for this work date (same resolver HR dashboards/reports use).
+    // Effective shift + scheduled breaks + approved half-day leave/WFH schedule for this work date.
     const { loadShiftPolicies, shiftSummaryFor } = await import("./shift/shift-policy.server");
     const { evaluateMorningPunctuality } = await import("./attendance/attendance-monitoring");
     const { loadResolvedBreaksForEmployee } = await import("./breaks/break-policy.server");
-    const [{ policies: shiftPolicies }, { scheduledBreaks }] = await Promise.all([
+    const { toScheduledBreakWindows } = await import("./breaks/break-policy");
+    const [{ policies: shiftPolicies }, { scheduledBreaks }, approvedReqsRes] = await Promise.all([
       loadShiftPolicies(supabase as never),
       loadResolvedBreaksForEmployee(supabase as never, userId, workDate),
+      loadApprovedRequestsForUserDate(supabase, userId, workDate),
     ]);
     const shift = shiftSummaryFor(shiftPolicies, workDate, userId);
+    const dailySchedule = resolveEffectiveDailySchedule(
+      shift,
+      toScheduledBreakWindows(scheduledBreaks).map((b) => ({
+        name: b.label,
+        category: b.kind,
+        startTime: `${String(Math.floor(b.startMinutes / 60)).padStart(2, "0")}:${String(b.startMinutes % 60).padStart(2, "0")}`,
+        endTime: `${String(Math.floor(b.endMinutes / 60)).padStart(2, "0")}:${String(b.endMinutes % 60).padStart(2, "0")}`,
+      })),
+      approvedReqsRes.rows,
+    );
     const arrivalEval = evaluateMorningPunctuality(
       (day as { check_in_at?: string | null } | null)?.check_in_at ?? null,
       workDate,
       new Date(),
-      (day as { exception_type?: string | null } | null)?.exception_type ?? "none",
-      shift.shiftStart,
+      dailySchedule.hasFullDayLeave
+        ? "leave"
+        : ((day as { exception_type?: string | null } | null)?.exception_type ?? "none"),
+      dailySchedule.effectiveRequiredCheckIn,
     );
     const arrival = {
       status: arrivalEval.arrivalStatus,
@@ -122,11 +159,18 @@ export const getMyDay = createServerFn({ method: "POST" })
       label: arrivalEval.displayLabel,
       scheduledTimeIst: arrivalEval.scheduledTimeIst,
     };
+    const rawSegments = (day as { work_mode_segments?: unknown } | null)?.work_mode_segments;
+    const workModeSegments: WorkModeSegment[] = Array.isArray(rawSegments)
+      ? (rawSegments as WorkModeSegment[])
+      : [];
 
     if (!day) {
       return {
         shift,
         scheduledBreaks,
+        dailySchedule,
+        workModeSegments: [] as WorkModeSegment[],
+        manualCorrectionMeta: null,
         arrival,
         workDate,
         day: null,
@@ -195,8 +239,35 @@ export const getMyDay = createServerFn({ method: "POST" })
       targets: aggregateAllocationTargets(allocations),
     });
 
+    const rawEntrySource = (day as { entry_source?: string | null } | null)?.entry_source ?? null;
+    const entrySource =
+      rawEntrySource ??
+      (day?.work_mode === "wfo" && day?.location_status === "verified"
+        ? "geofence_verified"
+        : day?.work_mode === "wfh"
+          ? "wfh_authorized"
+          : "geofence_verified");
+    const isManualOverride = isManualOverrideSource(entrySource);
+    const manualCorrectionMeta = day
+      ? {
+          entrySource,
+          entrySourceLabel: formatEntrySourceLabel(entrySource),
+          isManualOverride,
+          manualCorrectedAt: (day as { manual_corrected_at?: string | null }).manual_corrected_at ?? null,
+          manualCorrectionCount: Number((day as { manual_correction_count?: number | null }).manual_correction_count ?? 0),
+          // Public non-sensitive reason shown cleanly; administrative evidence stays private to HR/Admin
+          manualCorrectionSummary: isManualOverride
+            ? ((day as { manual_correction_reason?: string | null }).manual_correction_reason ??
+                "Verified attendance updated by authorized HR/Admin")
+            : null,
+        }
+      : null;
+
     return {
       shift,
+      dailySchedule,
+      workModeSegments,
+      manualCorrectionMeta,
       arrival,
       workDate,
       day,
@@ -272,14 +343,42 @@ export const checkIn = createServerFn({ method: "POST" })
     const existing = await loadDay(supabase, userId, workDate);
     if (existing?.check_in_at) throw new Error("You are already checked in for today.");
 
-    const requiredMinutes =
+    const { loadShiftPolicies, shiftSummaryFor } = await import("./shift/shift-policy.server");
+    const { loadResolvedBreaksForEmployee } = await import("./breaks/break-policy.server");
+    const { toScheduledBreakWindows } = await import("./breaks/break-policy");
+    const [{ policies: shiftPolicies }, { scheduledBreaks }, approvedReqsRes, { data: profileRow }] =
+      await Promise.all([
+        loadShiftPolicies(supabase as never),
+        loadResolvedBreaksForEmployee(supabase as never, userId, workDate),
+        loadApprovedRequestsForUserDate(supabase, userId, workDate),
+        supabase.from("profiles").select("work_location").eq("id", userId).maybeSingle(),
+      ]);
+    const shift = shiftSummaryFor(shiftPolicies, workDate, userId);
+    const dailySchedule = resolveEffectiveDailySchedule(
+      shift,
+      toScheduledBreakWindows(scheduledBreaks).map((b) => ({
+        name: b.label,
+        category: b.kind,
+        startTime: `${String(Math.floor(b.startMinutes / 60)).padStart(2, "0")}:${String(b.startMinutes % 60).padStart(2, "0")}`,
+        endTime: `${String(Math.floor(b.endMinutes / 60)).padStart(2, "0")}:${String(b.endMinutes % 60).padStart(2, "0")}`,
+      })),
+      approvedReqsRes.rows,
+    );
+
+    const baseAllocMinutes =
       allocations.length > 0
         ? Math.round(
-          allocations.reduce((sum, a) => sum + Number(a.hours_per_day ?? 0), 0) * 60,
-        )
+            allocations.reduce((sum, a) => sum + Number(a.hours_per_day ?? 0), 0) * 60,
+          )
         : 480;
+    const requiredMinutes =
+      dailySchedule.halfDayLeaveSession && dailySchedule.effectiveRequiredMinutes > 0
+        ? dailySchedule.effectiveRequiredMinutes
+        : baseAllocMinutes > 0
+          ? baseAllocMinutes
+          : 480;
 
-    // Location & WFH authorization gates
+    // Location & WFH authorization gates (respecting Half-Day WFH session boundaries)
     let location = {
       location_status: "not_required" as string,
       location_latitude: null as number | null,
@@ -289,61 +388,133 @@ export const checkIn = createServerFn({ method: "POST" })
       office_location_id: null as string | null,
     };
 
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const istClock = istMinuteOfInstant(now);
+    const deviceCat = classifyDeviceCategory(
+      (data.device?.["user_agent"] as string | null) ?? null,
+      (data.device?.["platform"] as string | null) ?? null,
+    );
+
     if (requiresLocation(data.workMode)) {
       const offices = await loadActiveOffices(supabase);
-      location = evaluateWfoGeofence(data.location, offices);
+      try {
+        location = evaluateWfoGeofence(data.location, offices, now.getTime());
+      } catch (err) {
+        if (err instanceof GeofenceError) {
+          await recordGeofenceAttemptInternal({
+            userId,
+            workDate,
+            officeId: err.officeId,
+            configuredRadiusM: err.configuredRadiusMeters,
+            calculatedDistanceM: err.distanceMeters,
+            reportedAccuracyM: err.accuracyMeters,
+            readingAgeMs: err.readingAgeMs,
+            failureCategory: err.category,
+            deviceCategory: deviceCat,
+          });
+          throw new Error(serializeGeofenceError(err));
+        }
+        throw err;
+      }
     } else if (data.workMode === "wfh") {
-      const [{ data: wfhRequests }, { data: profileRow }] = await Promise.all([
-        supabase
-          .from("requests")
-          .select("id")
-          .eq("user_id", userId)
-          .eq("request_type", "wfh")
-          .eq("status", "approved")
-          .lte("start_date", workDate)
-          .gte("end_date", workDate)
-          .limit(1),
-        supabase
-          .from("profiles")
-          .select("work_location")
-          .eq("id", userId)
-          .maybeSingle(),
-      ]);
-
       const projectWorkModes = allocations.map(
         (a) => (a.projects as { work_mode?: string | null } | null)?.work_mode ?? null,
       );
       const isRemoteProfile =
         profileRow?.work_location === "remote" || profileRow?.work_location === "hybrid";
+      const hasRemoteCapableProject = projectWorkModes.some(
+        (mode) => mode === "remote" || mode === "hybrid",
+      );
+
+      const wfhWindowEval = evaluateWfhWindowAtTime({
+        dailySchedule,
+        istMinutesOfDay: istClock.minutes,
+        hasPermanentRemoteEligibility: isRemoteProfile || hasRemoteCapableProject,
+      });
 
       evaluateWfhAuthorization({
         projectWorkModes,
-        hasApprovedWfhToday: (wfhRequests ?? []).length > 0,
+        hasApprovedWfhToday: wfhWindowEval.allowed && wfhWindowEval.mode !== "permanent",
         isAuthorizedRemoteRole: isRemoteProfile,
+        halfDayWfhDenialReason: wfhWindowEval.allowed ? null : wfhWindowEval.reason,
       });
     }
 
-    const payload = {
+    const initialSegment: WorkModeSegment = {
+      mode: data.workMode === "wfo" ? "wfo" : data.workMode === "wfh" ? "wfh" : "field",
+      started_at: nowIso,
+      ended_at: null,
+      session:
+        data.workMode === "wfh" && dailySchedule.halfDayWfhSession
+          ? dailySchedule.halfDayWfhSession
+          : null,
+      location_status: location.location_status,
+      office_location_id: location.office_location_id,
+      location_distance_m: location.location_distance_m,
+    };
+
+    const basePayload = {
       user_id: userId,
       work_date: workDate,
       work_mode: data.workMode,
-      check_in_at: new Date().toISOString(),
+      check_in_at: nowIso,
       late_reason: data.lateReason?.trim() || null,
       check_in_device: (data.device ?? {}) as never,
-      required_minutes: requiredMinutes > 0 ? requiredMinutes : 480,
+      required_minutes: requiredMinutes,
       ...location,
     };
+    const extendedPayload = {
+      ...basePayload,
+      work_mode_segments: [initialSegment],
+      entry_source: data.workMode === "wfo" ? "geofence_verified" : "wfh_authorized",
+    };
 
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const loose = supabase as unknown as import("@supabase/supabase-js").SupabaseClient<any>;
+    let row: any;
+    const extRes = existing
+      ? await loose
+          .from("attendance_days")
+          .update(extendedPayload)
+          .eq("id", existing.id)
+          .select("*")
+          .single()
+      : await loose.from("attendance_days").insert(extendedPayload).select("*").single();
 
-    const { data: row, error } = existing
-      ? await supabase
-        .from("attendance_days")
-        .update(payload)
-        .eq("id", existing.id)
-        .select("*")
-        .single()
-      : await supabase.from("attendance_days").insert(payload).select("*").single();
-    if (error) throw error;
+    if (!extRes.error && extRes.data) {
+      row = extRes.data;
+    } else if (isMissingSchemaResourceError(extRes.error)) {
+      const baseRes = existing
+        ? await loose
+            .from("attendance_days")
+            .update(basePayload)
+            .eq("id", existing.id)
+            .select("*")
+            .single()
+        : await loose.from("attendance_days").insert(basePayload).select("*").single();
+      if (baseRes.error) throw baseRes.error;
+      row = baseRes.data;
+    } else {
+      throw extRes.error;
+    }
+
+    if (requiresLocation(data.workMode)) {
+      await recordGeofenceAttemptInternal({
+        userId,
+        workDate,
+        officeId: row.office_location_id ?? null,
+        calculatedDistanceM:
+          row.location_distance_m == null ? null : Number(row.location_distance_m),
+        reportedAccuracyM:
+          row.location_accuracy_m == null ? null : Number(row.location_accuracy_m),
+        readingAgeMs:
+          data.location?.readingAgeMs == null ? null : Number(data.location.readingAgeMs),
+        failureCategory: "verified",
+        deviceCategory: deviceCat,
+        finalAttendanceId: row.id,
+      });
+    }
 
     await writeAudit(supabase, {
       actorId: userId,
@@ -356,10 +527,179 @@ export const checkIn = createServerFn({ method: "POST" })
         location_status: row.location_status,
         location_distance_m: row.location_distance_m,
         office_location_id: row.office_location_id,
+        half_day_leave_session: dailySchedule.halfDayLeaveSession,
+        half_day_wfh_session: dailySchedule.halfDayWfhSession,
       },
     });
 
     return { day: row };
+  });
+
+export const switchWorkMode = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator(
+    (input: {
+      workMode: "wfo" | "wfh";
+      location?: { latitude: number; longitude: number; accuracy?: number | null } | null;
+    }) => {
+      if (input?.workMode !== "wfo" && input?.workMode !== "wfh") {
+        throw new Error("Choose Work From Office (WFO) or Work From Home (WFH).");
+      }
+      return input;
+    },
+  )
+  .handler(async ({ data, context }) => {
+    const { supabase, userId } = context;
+    await requirePermission(supabase, userId, "attendance:log:self");
+
+    const workDate = todayIso();
+    const day = await loadDay(supabase, userId, workDate);
+    if (!day?.check_in_at) {
+      throw new Error("Check in first before switching work mode.");
+    }
+    if (day.check_out_at) {
+      throw new Error("You have already checked out for today.");
+    }
+    if (day.work_mode === data.workMode) {
+      return { day };
+    }
+
+    const { loadShiftPolicies, shiftSummaryFor } = await import("./shift/shift-policy.server");
+    const { loadResolvedBreaksForEmployee } = await import("./breaks/break-policy.server");
+    const { toScheduledBreakWindows } = await import("./breaks/break-policy");
+    const [{ policies: shiftPolicies }, { scheduledBreaks }, approvedReqsRes, { data: profileRow }, allocations] =
+      await Promise.all([
+        loadShiftPolicies(supabase as never),
+        loadResolvedBreaksForEmployee(supabase as never, userId, workDate),
+        loadApprovedRequestsForUserDate(supabase, userId, workDate),
+        supabase.from("profiles").select("work_location").eq("id", userId).maybeSingle(),
+        loadWorkableAllocations(supabase, userId),
+      ]);
+    const shift = shiftSummaryFor(shiftPolicies, workDate, userId);
+    const dailySchedule = resolveEffectiveDailySchedule(
+      shift,
+      toScheduledBreakWindows(scheduledBreaks).map((b) => ({
+        name: b.label,
+        category: b.kind,
+        startTime: `${String(Math.floor(b.startMinutes / 60)).padStart(2, "0")}:${String(b.startMinutes % 60).padStart(2, "0")}`,
+        endTime: `${String(Math.floor(b.endMinutes / 60)).padStart(2, "0")}:${String(b.endMinutes % 60).padStart(2, "0")}`,
+      })),
+      approvedReqsRes.rows,
+    );
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const istClock = istMinuteOfInstant(now);
+
+    let locationPatch: Record<string, unknown> = {
+      location_status: "not_required",
+    };
+
+    if (data.workMode === "wfo") {
+      const offices = await loadActiveOffices(supabase);
+      locationPatch = evaluateWfoGeofence(data.location, offices);
+    } else {
+      const projectWorkModes = allocations.map(
+        (a) => (a.projects as { work_mode?: string | null } | null)?.work_mode ?? null,
+      );
+      const isRemoteProfile =
+        profileRow?.work_location === "remote" || profileRow?.work_location === "hybrid";
+      const hasRemoteCapableProject = projectWorkModes.some(
+        (mode) => mode === "remote" || mode === "hybrid",
+      );
+      const wfhWindowEval = evaluateWfhWindowAtTime({
+        dailySchedule,
+        istMinutesOfDay: istClock.minutes,
+        hasPermanentRemoteEligibility: isRemoteProfile || hasRemoteCapableProject,
+      });
+      evaluateWfhAuthorization({
+        projectWorkModes,
+        hasApprovedWfhToday: wfhWindowEval.allowed && wfhWindowEval.mode !== "permanent",
+        isAuthorizedRemoteRole: isRemoteProfile,
+        halfDayWfhDenialReason: wfhWindowEval.allowed ? null : wfhWindowEval.reason,
+      });
+    }
+
+    const existingRawSegments = (day as { work_mode_segments?: unknown }).work_mode_segments;
+    const prevSegments: WorkModeSegment[] = Array.isArray(existingRawSegments)
+      ? (existingRawSegments as WorkModeSegment[]).map((seg) =>
+          seg.ended_at ? seg : { ...seg, ended_at: nowIso },
+        )
+      : [
+          {
+            mode: day.work_mode === "wfo" ? "wfo" : day.work_mode === "wfh" ? "wfh" : "field",
+            started_at: day.check_in_at,
+            ended_at: nowIso,
+            location_status: day.location_status ?? "not_required",
+            office_location_id: day.office_location_id ?? null,
+            location_distance_m:
+              day.location_distance_m == null ? null : Number(day.location_distance_m),
+          },
+        ];
+
+    const nextSegment: WorkModeSegment = {
+      mode: data.workMode,
+      started_at: nowIso,
+      ended_at: null,
+      session:
+        data.workMode === "wfh"
+          ? dailySchedule.halfDayWfhSession
+          : dailySchedule.halfDayWfhSession === "first_half"
+            ? "second_half"
+            : dailySchedule.halfDayWfhSession === "second_half"
+              ? "first_half"
+              : null,
+      location_status: String(locationPatch["location_status"] ?? "not_required"),
+      office_location_id: (locationPatch["office_location_id"] as string | null) ?? null,
+      location_distance_m: (locationPatch["location_distance_m"] as number | null) ?? null,
+    };
+
+    const nextSegments = [...prevSegments, nextSegment];
+    const baseUpdate = {
+      work_mode: data.workMode,
+      ...locationPatch,
+    };
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const loose = supabase as unknown as import("@supabase/supabase-js").SupabaseClient<any>;
+    let updated: any;
+    const extRes = await loose
+      .from("attendance_days")
+      .update({ ...baseUpdate, work_mode_segments: nextSegments })
+      .eq("id", day.id)
+      .select("*")
+      .single();
+
+    if (!extRes.error && extRes.data) {
+      updated = extRes.data;
+    } else if (isMissingSchemaResourceError(extRes.error)) {
+      const baseRes = await loose
+        .from("attendance_days")
+        .update(baseUpdate)
+        .eq("id", day.id)
+        .select("*")
+        .single();
+      if (baseRes.error) throw baseRes.error;
+      updated = baseRes.data;
+    } else {
+      throw extRes.error;
+    }
+
+    await writeAudit(supabase, {
+      actorId: userId,
+      action: "attendance.work_mode_switched",
+      entityType: "attendance_day",
+      entityId: day.id,
+      detail: {
+        from_mode: day.work_mode,
+        to_mode: data.workMode,
+        switched_at: nowIso,
+        location_status: updated.location_status,
+        office_location_id: updated.office_location_id,
+      },
+    });
+
+    return { day: updated, workModeSegments: nextSegments };
   });
 
 export const checkOut = createServerFn({ method: "POST" })

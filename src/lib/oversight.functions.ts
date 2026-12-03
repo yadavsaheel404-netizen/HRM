@@ -5,7 +5,7 @@ import { writeAudit } from "./audit.server";
 import { notify } from "./daily-queries.server";
 import { isReviewAction, type ReviewActionValue } from "./enums";
 import { canManageCompanyCalendar } from "./permissions";
-import { loadOversightRows, summariseRows, type OversightFilter } from "./oversight.server";
+import { loadOversightMonitoring, type OversightFilter } from "./oversight.server";
 import { loadProfileNames, nameOf } from "./profile-names.server";
 import { evalCanReviewOrEscalateSafe, resolveSupervisorScope } from "./schema-compat.server";
 import { daysAgoIso, todayIso } from "./timezone";
@@ -29,12 +29,18 @@ export const getOversight = createServerFn({ method: "POST" })
     await requirePermission(supabase, userId, "attendance:read:team");
     const actor = await loadActor(supabase, userId);
     const filter = defaultRange(data);
-    const allRows = await loadOversightRows(supabase, filter);
     const scope = actor.permissions.includes("attendance:read:all")
       ? null
       : await resolveSupervisorScope(supabase, userId, actor.roles);
-    const rows = scope ? allRows.filter((r) => scope.scopedUserIds.has(r.userId)) : allRows;
-    return { filter, rows, summary: summariseRows(rows) };
+    const monitoring = await loadOversightMonitoring(supabase, filter, {
+      scopedUserIds: scope?.scopedUserIds ?? null,
+      includeUnrecordedSingleDay: filter.from === filter.to,
+    });
+    return {
+      filter,
+      isOrgWide: scope === null,
+      ...monitoring,
+    };
   });
 
 /** Consolidated EOD list for reviewers. */
@@ -77,11 +83,11 @@ export const listTeamEods = createServerFn({ method: "POST" })
 
     const { data: events } = ids.length
       ? await supabase
-          .from("review_events")
-          .select("id, entity_id, action, note, reviewer_id, created_at")
-          .eq("entity_type", "eod_report")
-          .in("entity_id", ids)
-          .order("created_at", { ascending: false })
+        .from("review_events")
+        .select("id, entity_id, action, note, reviewer_id, created_at")
+        .eq("entity_type", "eod_report")
+        .in("entity_id", ids)
+        .order("created_at", { ascending: false })
       : { data: [] as unknown[] };
 
     // profile_names() keeps author and reviewer names visible even when the
@@ -364,11 +370,11 @@ export const upsertCalendarDay = createServerFn({ method: "POST" })
 
     const { data: row, error } = existing
       ? await supabase
-          .from("org_calendar_days")
-          .update(payload)
-          .eq("id", existing.id)
-          .select("*")
-          .single()
+        .from("org_calendar_days")
+        .update(payload)
+        .eq("id", existing.id)
+        .select("*")
+        .single()
       : await supabase.from("org_calendar_days").insert(payload).select("*").single();
     if (error) throw error;
 

@@ -17,9 +17,31 @@ import {
   type RequestApprovalSummary,
 } from "./request-routing";
 import { loadProfileNames, nameOf } from "./profile-names.server";
-import { evalCanReviewOrEscalateSafe, resolveSupervisorScope } from "./schema-compat.server";
+import {
+  evalCanReviewOrEscalateSafe,
+  isMissingSchemaResourceError,
+  resolveSupervisorScope,
+} from "./schema-compat.server";
 import { ROLE_LABELS, resolvePrimaryRole, type AppRole } from "./permissions";
 import { excludeProtectedAccounts } from "./work-type";
+import { todayIso } from "./timezone";
+import {
+  computeShiftHalfDayWindows,
+  formatRequestDurationLabel,
+  normalizeDurationType,
+  normalizeHalfDaySession,
+  resolveEffectiveDailySchedule,
+  type HalfDaySession,
+  type RequestDurationType,
+} from "./requests/half-day";
+import { validateRequestSubmissionConflict } from "./requests/request-conflicts";
+import {
+  BASE_REQUEST_SELECT,
+  EXTENDED_REQUEST_SELECT,
+  hydrateRequestRecord,
+  queryRequestsSafe,
+  type SafeRequestRecord,
+} from "./requests/requests-schema.server";
 
 async function loadPrimaryRoleLabels(
   userIds: readonly (string | null | undefined)[],
@@ -84,9 +106,6 @@ async function resolveRequestLead(
 }
 
 
-const REQUEST_SELECT =
-  "id, user_id, request_type, start_date, end_date, reason, day_id, requested_check_in, requested_check_out, status, routing_reason, submitted_at, decided_at, created_at";
-
 const APPROVAL_SELECT =
   "id, request_id, tier, approver_id, decision, decided_by, decided_at, note, created_at";
 
@@ -95,22 +114,65 @@ export type SubmitRequestInput = {
   startDate: string;
   endDate: string;
   reason: string;
+  durationType?: RequestDurationType | string | null;
+  halfDaySession?: HalfDaySession | string | null;
   requestedCheckIn?: string | null;
   requestedCheckOut?: string | null;
 };
 
 /**
- * Tells the UI, before anything is typed, whether this person's requests can be
- * routed at all. Staff with no resolvable reporting lead are blocked, so we warn
- * up front instead of failing on submit.
+ * Resolves the employee's effective shift & break-derived First/Second Half windows
+ * for a given IST date using the authoritative shift + break policy resolvers.
  */
-export const previewRequestRouting = createServerFn({ method: "GET" })
+async function resolveShiftWindowsForEmployeeDate(
+  supabase: SupabaseClient<Database>,
+  userId: string,
+  targetDate: string,
+) {
+  const [{ loadShiftPolicies }, { loadResolvedBreaksForEmployee }, { resolveShiftPolicy }, { toScheduledBreakWindows }] =
+    await Promise.all([
+      import("./shift/shift-policy.server"),
+      import("./breaks/break-policy.server"),
+      import("./shift/shift-policy"),
+      import("./breaks/break-policy"),
+    ]);
+
+  const [{ policies }, { scheduledBreaks }] = await Promise.all([
+    loadShiftPolicies(supabase as never),
+    loadResolvedBreaksForEmployee(supabase as never, userId, targetDate),
+  ]);
+  const shift = resolveShiftPolicy(policies, targetDate, userId);
+  const windows = computeShiftHalfDayWindows(
+    shift.shiftStart,
+    shift.shiftEnd,
+    toScheduledBreakWindows(scheduledBreaks).map((b) => ({
+      name: b.label,
+      category: b.kind,
+      startTime: `${String(Math.floor(b.startMinutes / 60)).padStart(2, "0")}:${String(b.startMinutes % 60).padStart(2, "0")}`,
+      endTime: `${String(Math.floor(b.endMinutes / 60)).padStart(2, "0")}:${String(b.endMinutes % 60).padStart(2, "0")}`,
+    })),
+  );
+  return { shift, windows, scheduledBreaks };
+}
+
+/**
+ * Tells the UI, before anything is typed, whether this person's requests can be
+ * routed at all, plus the dynamic First/Second Half shift windows for the selected date.
+ */
+export const previewRequestRouting = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .handler(async ({ context }) => {
+  .validator((input: { startDate?: string } | undefined) => input ?? {})
+  .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    const [{ data: profile }, { data: roleRows }] = await Promise.all([
+    const targetDate =
+      data?.startDate && /^\d{4}-\d{2}-\d{2}$/.test(data.startDate)
+        ? data.startDate
+        : todayIso();
+
+    const [{ data: profile }, { data: roleRows }, shiftCtx] = await Promise.all([
       supabase.from("profiles").select("reporting_lead_id").eq("id", userId).maybeSingle(),
       supabase.from("user_roles").select("role").eq("user_id", userId),
+      resolveShiftWindowsForEmployeeDate(supabase, userId, targetDate),
     ]);
     const leadId = await resolveRequestLead(supabase, userId, profile?.reporting_lead_id ?? null);
     const route = routeRequest({
@@ -127,30 +189,119 @@ export const previewRequestRouting = createServerFn({ method: "GET" })
       tiers: route.tiers,
       leadName: leadId && names ? (names.get(leadId)?.fullName ?? null) : null,
       leadRoleLabel: leadId ? (roleLabels.get(leadId) ?? null) : null,
+      targetDate,
+      halfDayWindows: shiftCtx.windows,
     };
   });
 
 export const submitRequest = createServerFn({ method: "POST" })
-
   .middleware([requireSupabaseAuth])
   .validator((input: SubmitRequestInput) => {
     if (!isRequestType(input?.requestType)) throw new Error("Pick a valid request type.");
-    if (!input?.startDate || !input?.endDate) throw new Error("Pick the dates for this request.");
-    if (input.endDate < input.startDate) throw new Error("The end date is before the start date.");
+    if (!input?.startDate) throw new Error("Pick the date for this request.");
+    const dur = normalizeDurationType(input?.durationType);
+    const endDate = dur === "half_day" ? input.startDate : input?.endDate;
+    if (!endDate) throw new Error("Pick the dates for this request.");
+    if (endDate < input.startDate) throw new Error("The end date is before the start date.");
+    if (dur === "half_day" && input.requestType !== "leave" && input.requestType !== "wfh") {
+      throw new Error("Half-Day selection is only available for Leave and Work From Home.");
+    }
+    if (dur === "half_day" && !normalizeHalfDaySession(input?.halfDaySession)) {
+      throw new Error("Choose First Half or Second Half for a Half-Day request.");
+    }
     if (!input?.reason?.trim()) throw new Error("Add a reason for this request.");
-    return input;
+    return { ...input, endDate };
   })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "requests:submit:self");
 
-    const [{ data: profile }, { data: roleRows }] = await Promise.all([
-      supabase.from("profiles").select("full_name, reporting_lead_id").eq("id", userId).maybeSingle(),
-      supabase.from("user_roles").select("role").eq("user_id", userId),
+    const durationType = normalizeDurationType(data.durationType);
+    const halfDaySession =
+      durationType === "half_day" ? normalizeHalfDaySession(data.halfDaySession) : null;
+    const effectiveEndDate = durationType === "half_day" ? data.startDate : data.endDate;
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const [
+      { enumerateIsoDates, getAttendanceCycleForDate },
+      { loadCalendarSettingsSafe, loadCalendarOverridesSafe },
+    ] = await Promise.all([
+      import("./calendar/company-calendar"),
+      import("./calendar.functions"),
     ]);
 
+    const [
+      { data: profile },
+      { data: roleRows },
+      { workType },
+      shiftCtx,
+      { settings: calendarSettings },
+      { overrides: calendarOverrides },
+      existingReqsRes,
+    ] = await Promise.all([
+      supabase
+        .from("profiles")
+        .select("full_name, reporting_lead_id, department_id")
+        .eq("id", userId)
+        .maybeSingle(),
+      supabase.from("user_roles").select("role").eq("user_id", userId),
+      import("./work-type.server").then((m) => m.loadProfileWorkTypeAssignment(supabase, userId)),
+      resolveShiftWindowsForEmployeeDate(supabase, userId, data.startDate),
+      loadCalendarSettingsSafe(supabase as never),
+      loadCalendarOverridesSafe(supabase as never, data.startDate, effectiveEndDate),
+      queryRequestsSafe(supabase, (table, cols) =>
+        table
+          .select(cols)
+          .eq("user_id", userId)
+          .in("status", ["pending", "approved"])
+          .lte("start_date", effectiveEndDate)
+          .gte("end_date", data.startDate),
+      ),
+    ]);
+
+    const cycleKeys = [
+      ...new Set(
+        enumerateIsoDates(data.startDate, effectiveEndDate).map(
+          (d) => getAttendanceCycleForDate(d).key,
+        ),
+      ),
+    ];
+    const finalizedCycleKeys = new Set<string>();
+    if (cycleKeys.length > 0) {
+      const { data: cyclePeriods, error: cycleErr } = await (supabaseAdmin as any)
+        .from("attendance_cycle_periods")
+        .select("cycle_key, status")
+        .in("cycle_key", cycleKeys);
+      if (!cycleErr && cyclePeriods) {
+        for (const p of cyclePeriods as Array<{ cycle_key: string; status: string }>) {
+          if (p.status === "finalized") finalizedCycleKeys.add(p.cycle_key);
+        }
+      }
+    }
+
+    const conflictCheck = validateRequestSubmissionConflict({
+      candidate: {
+        requestType: data.requestType,
+        durationType,
+        halfDaySession,
+        startDate: data.startDate,
+        endDate: effectiveEndDate,
+      },
+      existingRequests: existingReqsRes.rows,
+      calendarSettings,
+      calendarOverrides,
+      employeeDepartmentId: profile?.department_id ?? null,
+      employeeWorkType: workType ?? null,
+      finalizedCycleKeys,
+    });
+    if (!conflictCheck.ok) {
+      throw new Error(conflictCheck.message);
+    }
+
     const route = routeRequest({
-      submitterRoles: (roleRows ?? []).map((r) => r.role as AppRole),
+      submitterRoles: ((roleRows ?? []) as Array<{ role: string }>).map(
+        (r) => r.role as AppRole,
+      ),
       reportingLeadId: await resolveRequestLead(supabase, userId, profile?.reporting_lead_id ?? null),
     });
 
@@ -158,22 +309,61 @@ export const submitRequest = createServerFn({ method: "POST" })
       throw new Error(route.blockedReason ?? NO_REPORTING_LEAD_MESSAGE);
     }
 
+    const selectedHalfWindow =
+      halfDaySession === "first_half"
+        ? shiftCtx.windows.firstHalf
+        : halfDaySession === "second_half"
+          ? shiftCtx.windows.secondHalf
+          : null;
 
-    const { data: request, error } = await supabase
+    const baseInsert = {
+      user_id: userId,
+      request_type: data.requestType as RequestTypeValue,
+      start_date: data.startDate,
+      end_date: effectiveEndDate,
+      reason: data.reason.trim(),
+      requested_check_in: data.requestedCheckIn || null,
+      requested_check_out: data.requestedCheckOut || null,
+      routing_reason: route.reason,
+    };
+
+    const extendedInsert = {
+      ...baseInsert,
+      duration_type: durationType,
+      half_day_session: halfDaySession,
+      session_start_time: selectedHalfWindow ? `${selectedHalfWindow.startTime}:00` : null,
+      session_end_time: selectedHalfWindow ? `${selectedHalfWindow.endTime}:00` : null,
+      effective_shift_start: `${shiftCtx.windows.shiftStart}:00`,
+      effective_shift_end: `${shiftCtx.windows.shiftEnd}:00`,
+    };
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const loose = supabase as unknown as SupabaseClient<any>;
+    let request: SafeRequestRecord;
+    const extInsertRes = await loose
       .from("requests")
-      .insert({
-        user_id: userId,
-        request_type: data.requestType as RequestTypeValue,
-        start_date: data.startDate,
-        end_date: data.endDate,
-        reason: data.reason.trim(),
-        requested_check_in: data.requestedCheckIn || null,
-        requested_check_out: data.requestedCheckOut || null,
-        routing_reason: route.reason,
-      })
-      .select(REQUEST_SELECT)
+      .insert(extendedInsert)
+      .select(EXTENDED_REQUEST_SELECT)
       .single();
-    if (error) throw error;
+
+    if (!extInsertRes.error && extInsertRes.data) {
+      request = hydrateRequestRecord(extInsertRes.data as Record<string, unknown>);
+    } else if (isMissingSchemaResourceError(extInsertRes.error)) {
+      if (durationType === "half_day") {
+        throw new Error(
+          "Half-Day requests require the database schema update (20261202100000_half_day_leave_and_wfh_requests.sql) to be applied.",
+        );
+      }
+      const baseRes = await loose
+        .from("requests")
+        .insert(baseInsert)
+        .select(BASE_REQUEST_SELECT)
+        .single();
+      if (baseRes.error) throw baseRes.error;
+      request = hydrateRequestRecord(baseRes.data as Record<string, unknown>);
+    } else {
+      throw extInsertRes.error;
+    }
 
     const { error: approvalError } = await supabase.from("request_approvals").insert(
       route.tiers.map((tier) => ({
@@ -188,26 +378,35 @@ export const submitRequest = createServerFn({ method: "POST" })
     // (including HR when assigned as reporting person). Stage 2 HR approvers are
     // notified once Stage 1 approves, avoiding premature out-of-order approvals.
     let notified = 0;
-    const typeLabel = data.requestType.replace(/_/g, " ");
+    const durLabel = formatRequestDurationLabel(data.requestType, durationType, halfDaySession);
+    const windowSuffix = selectedHalfWindow ? ` (${selectedHalfWindow.label})` : "";
+    const dateRangeSummary =
+      data.startDate === effectiveEndDate ? data.startDate : `${data.startDate} → ${effectiveEndDate}`;
+
     if (route.tiers.includes("lead") && route.leadApproverId) {
       if (route.leadApproverId !== userId) {
         const ok = await notify(supabase, {
           userId: route.leadApproverId,
           actorId: userId,
           type: "request.submitted",
-          title: `${profile?.full_name ?? "A team member"} submitted a ${typeLabel} request (Reporting Approval)`,
-          body: `${data.startDate} → ${data.endDate}: ${data.reason.trim()}`,
+          title: `${profile?.full_name ?? "A team member"} submitted a ${durLabel} request (Reporting Approval)`,
+          body: `${dateRangeSummary}${windowSuffix}: ${data.reason.trim()}`,
           entityType: "request",
           entityId: request.id,
           section: "approvals",
           actionLabel: "Review as Reporting Person",
           actionUrl: `/requests?section=approvals&requestId=${request.id}&queue=reporting_mine`,
-          metadata: { requestType: data.requestType, employeeId: userId, stage: "reporting_person" },
+          metadata: {
+            requestType: data.requestType,
+            durationType,
+            halfDaySession,
+            employeeId: userId,
+            stage: "reporting_person",
+          },
         });
         if (ok) notified += 1;
       }
     } else if (route.tiers.includes("hr")) {
-      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const { data: hrRows } = await supabaseAdmin
         .from("user_roles")
         .select("user_id")
@@ -219,14 +418,20 @@ export const submitRequest = createServerFn({ method: "POST" })
           userId: recipient,
           actorId: userId,
           type: "request.hr_stage_ready",
-          title: `${profile?.full_name ?? "A team member"} submitted a ${typeLabel} request (HR Approval)`,
-          body: `${data.startDate} → ${data.endDate}: ${data.reason.trim()}`,
+          title: `${profile?.full_name ?? "A team member"} submitted a ${durLabel} request (HR Approval)`,
+          body: `${dateRangeSummary}${windowSuffix}: ${data.reason.trim()}`,
           entityType: "request",
           entityId: request.id,
           section: "approvals",
           actionLabel: "Review as HR",
           actionUrl: `/requests?section=approvals&requestId=${request.id}&queue=hr_final`,
-          metadata: { requestType: data.requestType, employeeId: userId, stage: "hr_final" },
+          metadata: {
+            requestType: data.requestType,
+            durationType,
+            halfDaySession,
+            employeeId: userId,
+            stage: "hr_final",
+          },
         });
         if (ok) notified += 1;
       }
@@ -237,7 +442,14 @@ export const submitRequest = createServerFn({ method: "POST" })
       action: "request.submitted",
       entityType: "request",
       entityId: request.id,
-      detail: { tiers: route.tiers, routing: route.reason, notified },
+      detail: {
+        tiers: route.tiers,
+        routing: route.reason,
+        durationType,
+        halfDaySession,
+        sessionWindow: selectedHalfWindow?.label ?? null,
+        notified,
+      },
     });
 
     return { request, tiers: route.tiers, routingReason: route.reason, notified };
@@ -294,14 +506,11 @@ export const listMyRequests = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
-    const { data: requests, error } = await supabase
-      .from("requests")
-      .select(REQUEST_SELECT)
-      .eq("user_id", userId)
-      .order("submitted_at", { ascending: false });
-    if (error) throw error;
-    const approvals = await loadRequestBundle(supabase, (requests ?? []).map((r) => r.id));
-    return (requests ?? []).map((r) => ({ ...r, approvals: approvals[r.id] ?? [] }));
+    const { rows: requests } = await queryRequestsSafe(supabase, (table, cols) =>
+      table.select(cols).eq("user_id", userId).order("submitted_at", { ascending: false }),
+    );
+    const approvals = await loadRequestBundle(supabase, requests.map((r) => r.id));
+    return requests.map((r) => ({ ...r, approvals: approvals[r.id] ?? [] }));
   });
 
 /** Everything the caller can act on or oversee, with explicit stage authorization. */
@@ -323,7 +532,7 @@ export const listRequestQueue = createServerFn({ method: "GET" })
       leadSupervisorScope,
       protectedIds,
       { data: myAssignedRows },
-      { data: rawRequests, error },
+      rawReqResult,
     ] = await Promise.all([
       actor.permissions.includes("requests:read:all")
         ? Promise.resolve(null)
@@ -333,17 +542,18 @@ export const listRequestQueue = createServerFn({ method: "GET" })
         : Promise.resolve(null),
       loadProtectedAccountIds(supabase),
       supabase.from("request_approvals").select("request_id").eq("approver_id", userId),
-      supabase
-        .from("requests")
-        .select(REQUEST_SELECT)
-        .neq("user_id", userId)
-        .order("submitted_at", { ascending: false })
-        .limit(200),
+      queryRequestsSafe(supabase, (table, cols) =>
+        table
+          .select(cols)
+          .neq("user_id", userId)
+          .order("submitted_at", { ascending: false })
+          .limit(250),
+      ),
     ]);
-    if (error) throw error;
+    const rawRequests = rawReqResult.rows;
 
     const assignedRequestIds = new Set((myAssignedRows ?? []).map((r) => r.request_id));
-    const visibleRaw = excludeProtectedAccounts(rawRequests ?? [], protectedIds);
+    const visibleRaw = excludeProtectedAccounts(rawRequests, protectedIds);
     const requests = readScope
       ? visibleRaw.filter(
           (r) => readScope.scopedUserIds.has(r.user_id) || assignedRequestIds.has(r.id),
@@ -415,17 +625,9 @@ export const listRequestQueue = createServerFn({ method: "GET" })
     };
   });
 
-async function applyApprovedRequest(request: {
-  id: string;
-  user_id: string;
-  request_type: string;
-  start_date: string;
-  end_date: string;
-  reason: string;
-  requested_check_in: string | null;
-  requested_check_out: string | null;
-}) {
+async function applyApprovedRequest(request: SafeRequestRecord) {
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const dur = normalizeDurationType(request.duration_type);
   const dates: string[] = [];
   const cur = new Date(`${request.start_date}T00:00:00Z`);
   const end = new Date(`${request.end_date}T00:00:00Z`);
@@ -435,6 +637,38 @@ async function applyApprovedRequest(request: {
   }
 
   if (request.request_type === "leave") {
+    if (dur === "half_day") {
+      // Half-Day Leave keeps the employee expected for the other half of the day.
+      // Never mark the entire day as exception_type='leave' and never inject synthetic attendance.
+      const shiftCtx = await resolveShiftWindowsForEmployeeDate(
+        supabaseAdmin,
+        request.user_id,
+        request.start_date,
+      );
+      const { rows: approvedOnDate } = await queryRequestsSafe(supabaseAdmin, (table, cols) =>
+        table
+          .select(cols)
+          .eq("user_id", request.user_id)
+          .eq("status", "approved")
+          .in("request_type", ["leave", "wfh"])
+          .lte("start_date", request.start_date)
+          .gte("end_date", request.start_date),
+      );
+      const schedule = resolveEffectiveDailySchedule(
+        shiftCtx.shift,
+        [],
+        approvedOnDate,
+      );
+      await supabaseAdmin
+        .from("attendance_days")
+        .update({
+          required_minutes: schedule.effectiveRequiredMinutes,
+        })
+        .eq("user_id", request.user_id)
+        .eq("work_date", request.start_date);
+      return;
+    }
+
     for (const workDate of dates) {
       await supabaseAdmin.from("attendance_days").upsert(
         {
@@ -447,6 +681,11 @@ async function applyApprovedRequest(request: {
       );
     }
   } else if (request.request_type === "wfh") {
+    if (dur === "half_day") {
+      // Half-Day WFH grants remote authorization ONLY for the approved half window.
+      // Never blindly convert the full attendance day row to permanent WFH.
+      return;
+    }
     for (const workDate of dates) {
       await supabaseAdmin
         .from("attendance_days")
@@ -569,25 +808,46 @@ export const decideRequest = createServerFn({ method: "POST" })
       (all ?? []).map((a) => ({ decision: a.decision as "pending" | "approved" | "rejected" })),
     );
 
-    const { data: request, error: reqError } = await supabase
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const loose = supabase as unknown as SupabaseClient<any>;
+    let request: SafeRequestRecord;
+    const extUpdateRes = await loose
       .from("requests")
       .update({ status: overall, decided_at: overall === "pending" ? null : now })
       .eq("id", data.requestId)
-      .select(`${REQUEST_SELECT}`)
+      .select(EXTENDED_REQUEST_SELECT)
       .single();
-    if (reqError) throw reqError;
+    if (!extUpdateRes.error && extUpdateRes.data) {
+      request = hydrateRequestRecord(extUpdateRes.data as Record<string, unknown>);
+    } else if (isMissingSchemaResourceError(extUpdateRes.error)) {
+      const baseUpdateRes = await loose
+        .from("requests")
+        .update({ status: overall, decided_at: overall === "pending" ? null : now })
+        .eq("id", data.requestId)
+        .select(BASE_REQUEST_SELECT)
+        .single();
+      if (baseUpdateRes.error) throw baseUpdateRes.error;
+      request = hydrateRequestRecord(baseUpdateRes.data as Record<string, unknown>);
+    } else {
+      throw extUpdateRes.error;
+    }
 
     if (overall === "approved") {
       await applyApprovedRequest(request);
     }
 
     const stageLabel = data.tier === "lead" ? "Reporting Person" : "HR";
+    const durLabel = formatRequestDurationLabel(
+      request.request_type,
+      request.duration_type,
+      request.half_day_session,
+    );
     await supabase.from("review_events").insert({
       entity_type: "request",
       entity_id: data.requestId,
       subject_user_id: request.user_id,
       action: data.decision === "approved" ? "approved" : "revision_requested",
-      note: data.note?.trim() || `${stageLabel} ${data.decision}`,
+      note: data.note?.trim() || `${stageLabel} ${data.decision} (${durLabel})`,
       reviewer_id: userId,
     });
 
@@ -621,8 +881,8 @@ export const decideRequest = createServerFn({ method: "POST" })
       type: `request.${data.tier}.${data.decision}`,
       title:
         overall === "pending"
-          ? `${approverDisplayName} ${data.decision} your request (${stageLabel} stage)`
-          : `Your ${request.request_type.replace(/_/g, " ")} request was ${overall}`,
+          ? `${approverDisplayName} ${data.decision} your ${durLabel} request (${stageLabel} stage)`
+          : `Your ${durLabel} request was ${overall}`,
       body: data.note?.trim() || null,
       entityType: "request",
       entityId: request.id,
@@ -631,6 +891,8 @@ export const decideRequest = createServerFn({ method: "POST" })
       actionUrl: `/requests?section=mine&requestId=${request.id}`,
       metadata: {
         requestType: request.request_type,
+        durationType: request.duration_type,
+        halfDaySession: request.half_day_session,
         status: overall,
         stage: data.tier === "lead" ? "reporting_person" : "hr_final",
       },
@@ -653,7 +915,10 @@ export const decideRequest = createServerFn({ method: "POST" })
       hrRecipients.delete(request.user_id);
 
       const empName = requesterProfile?.full_name ?? "An employee";
-      const reqTypeLabel = request.request_type.replace(/_/g, " ");
+      const dateStr =
+        request.start_date === request.end_date
+          ? request.start_date
+          : `${request.start_date} → ${request.end_date}`;
       for (const hrRecipient of hrRecipients) {
         await notify(supabase, {
           userId: hrRecipient,
@@ -661,9 +926,9 @@ export const decideRequest = createServerFn({ method: "POST" })
           type: "request.hr_stage_ready",
           title:
             hrRecipient === userId
-              ? `Reporting approval recorded — ${empName}'s ${reqTypeLabel} awaits your Final HR Approval`
-              : `${empName}'s ${reqTypeLabel} approved by Reporting Person — ready for Final HR Approval`,
-          body: `${request.start_date} → ${request.end_date}`,
+              ? `Reporting approval recorded — ${empName}'s ${durLabel} awaits your Final HR Approval`
+              : `${empName}'s ${durLabel} approved by Reporting Person — ready for Final HR Approval`,
+          body: dateStr,
           entityType: "request",
           entityId: request.id,
           section: "approvals",
@@ -671,6 +936,8 @@ export const decideRequest = createServerFn({ method: "POST" })
           actionUrl: `/requests?section=approvals&requestId=${request.id}&queue=hr_final`,
           metadata: {
             requestType: request.request_type,
+            durationType: request.duration_type,
+            halfDaySession: request.half_day_session,
             employeeId: request.user_id,
             stage: "hr_final",
           },
@@ -690,6 +957,8 @@ export const decideRequest = createServerFn({ method: "POST" })
         decision: data.decision,
         decided_at: now,
         dual_stage_same_user: dualStageSameUser,
+        durationType: request.duration_type,
+        halfDaySession: request.half_day_session,
         overall,
         note: data.note ?? null,
         notified,
@@ -708,15 +977,33 @@ export const cancelRequest = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "requests:submit:self");
-    const { data: row, error } = await supabase
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const loose = supabase as unknown as SupabaseClient<any>;
+    let row: SafeRequestRecord | null = null;
+    const extRes = await loose
       .from("requests")
       .update({ status: "cancelled", decided_at: new Date().toISOString() })
       .eq("id", data.requestId)
       .eq("user_id", userId)
       .eq("status", "pending")
-      .select(REQUEST_SELECT)
+      .select(EXTENDED_REQUEST_SELECT)
       .maybeSingle();
-    if (error) throw error;
+    if (!extRes.error) {
+      row = extRes.data ? hydrateRequestRecord(extRes.data as Record<string, unknown>) : null;
+    } else if (isMissingSchemaResourceError(extRes.error)) {
+      const baseRes = await loose
+        .from("requests")
+        .update({ status: "cancelled", decided_at: new Date().toISOString() })
+        .eq("id", data.requestId)
+        .eq("user_id", userId)
+        .eq("status", "pending")
+        .select(BASE_REQUEST_SELECT)
+        .maybeSingle();
+      if (baseRes.error) throw baseRes.error;
+      row = baseRes.data ? hydrateRequestRecord(baseRes.data as Record<string, unknown>) : null;
+    } else {
+      throw extRes.error;
+    }
     if (!row) throw new Error("Only your own pending request can be cancelled.");
     await writeAudit(supabase, {
       actorId: userId,

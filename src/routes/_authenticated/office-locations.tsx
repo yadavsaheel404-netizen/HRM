@@ -8,7 +8,7 @@ import { HubSubNav, ORG_HUB_TABS } from "@/components/hub-subnav";
 import { actorQueryOptions, useActor } from "@/hooks/use-actor";
 import { errorToAccessScreen } from "@/components/access-denied";
 import { listOfficeLocations, saveOfficeLocation } from "@/lib/locations.functions";
-import { readBrowserPosition } from "@/lib/geo";
+import { MAX_OFFICE_PIN_ACCURACY_METERS, readBrowserPosition } from "@/lib/geo";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -56,12 +56,17 @@ const BLANK = {
   longitude: "",
   radiusMeters: "70",
   isActive: true,
+  effectiveDate: "",
+  changeReason: "",
 };
 
 function OfficeLocationsPage() {
   const actor = useActor();
   const queryClient = useQueryClient();
-  const canManage = actor.can("org:manage:all");
+  const canManage =
+    actor.can("org:manage:all") ||
+    actor.can("attendance:update:all") ||
+    actor.roles.some((r) => r === "hr" || r === "admin" || r === "super_admin");
   const { data } = useSuspenseQuery({
     queryKey: ["office-locations"],
     queryFn: () => listOfficeLocations(),
@@ -87,6 +92,8 @@ function OfficeLocationsPage() {
           longitude: Number(form.longitude),
           radiusMeters: Number(form.radiusMeters),
           isActive: form.isActive,
+          effectiveDate: form.effectiveDate || null,
+          changeReason: form.changeReason || null,
         },
       });
       toast.success(form.id ? "Office updated." : "Office added.");
@@ -103,13 +110,19 @@ function OfficeLocationsPage() {
   async function useMyPosition() {
     setLocating(true);
     try {
-      const pos = await readBrowserPosition();
+      const pos = await readBrowserPosition({ sampleWindowMs: 6500 });
+      if (pos.accuracy == null || pos.accuracy > MAX_OFFICE_PIN_ACCURACY_METERS) {
+        toast.error(
+          `Blocked coarse location pin (accuracy ±${pos.accuracy != null ? Math.round(pos.accuracy) : "unknown"} m). Desktop IP geolocation can shift pins by kilometres. Enter verified map coordinates manually or use a GPS phone outdoors at the office entrance.`,
+        );
+        return;
+      }
       setForm((f) => ({
         ...f,
         latitude: String(pos.latitude),
         longitude: String(pos.longitude),
       }));
-      toast.success("Coordinates filled from your current position.");
+      toast.success(`Coordinates filled (accuracy ±${Math.round(pos.accuracy)} m).`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Location unavailable.");
     } finally {
@@ -172,7 +185,14 @@ function OfficeLocationsPage() {
                   <p className="tabular-nums text-xs text-muted-foreground">
                     {Number(office.latitude).toFixed(6)}, {Number(office.longitude).toFixed(6)} ·
                     radius {office.radius_meters}m
+                    {office.effective_date ? ` · Effective ${office.effective_date}` : ""}
                   </p>
+                  {office.last_modified_by_name || office.change_reason ? (
+                    <p className="text-[11px] text-muted-foreground">
+                      {office.last_modified_by_name ? `Updated by ${office.last_modified_by_name}` : "Updated"}
+                      {office.change_reason ? ` — ${office.change_reason}` : ""}
+                    </p>
+                  ) : null}
                 </div>
                 {canManage && (
                   <Button
@@ -187,6 +207,8 @@ function OfficeLocationsPage() {
                         longitude: String(office.longitude),
                         radiusMeters: String(office.radius_meters),
                         isActive: office.is_active,
+                        effectiveDate: office.effective_date ?? "",
+                        changeReason: "",
                       })
                     }
                   >
@@ -250,15 +272,38 @@ function OfficeLocationsPage() {
                     />
                   </div>
                 </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="office-radius">Radius (metres)</Label>
+                    <Input
+                      id="office-radius"
+                      type="number"
+                      min={20}
+                      max={5000}
+                      value={form.radiusMeters}
+                      onChange={(e) => setForm({ ...form, radiusMeters: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="office-effective-date">Effective date (optional)</Label>
+                    <Input
+                      id="office-effective-date"
+                      type="date"
+                      value={form.effectiveDate}
+                      onChange={(e) => setForm({ ...form, effectiveDate: e.target.value })}
+                    />
+                  </div>
+                </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="office-radius">Radius (metres)</Label>
+                  <Label htmlFor="office-reason">
+                    Change reason {form.id ? "(required)" : "(optional)"}
+                  </Label>
                   <Input
-                    id="office-radius"
-                    type="number"
-                    min={20}
-                    max={5000}
-                    value={form.radiusMeters}
-                    onChange={(e) => setForm({ ...form, radiusMeters: e.target.value })}
+                    id="office-reason"
+                    required={Boolean(form.id)}
+                    value={form.changeReason}
+                    onChange={(e) => setForm({ ...form, changeReason: e.target.value })}
+                    placeholder="e.g. Verified office entrance GPS coordinates"
                   />
                 </div>
                 <label

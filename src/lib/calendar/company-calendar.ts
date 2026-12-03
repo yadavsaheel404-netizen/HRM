@@ -4,9 +4,14 @@
 // strings evaluated with timezone-invariant UTC calendar math.
 
 import { evaluateBreakCompliance, evaluateMorningPunctuality } from "../attendance/attendance-monitoring";
+import { resolveApplicableBreakPolicies, type BreakPolicy } from "../breaks/break-policy";
 import { resolveShiftPolicy, type ShiftPolicy } from "../shift/shift-policy";
 import { ATTENDANCE_STATUS_LABELS, type DayMetrics } from "../daily.server";
 import { computeDayMetricsInMemory, deriveDayStatusInMemory } from "../oversight.server";
+import {
+  formatRequestDurationLabel,
+  resolveEffectiveDailySchedule,
+} from "../requests/half-day";
 
 export type CalendarDayKind = "working_day" | "weekly_off" | "holiday";
 export type CalendarScopeType = "organization" | "department" | "work_type" | "project";
@@ -205,6 +210,8 @@ export type EmployeeCycleApprovedRequest = {
   start_date: string;
   end_date: string;
   status: string;
+  duration_type?: string | null;
+  half_day_session?: string | null;
 };
 
 export type EmployeeCycleDrilldownDay = {
@@ -245,7 +252,9 @@ export type EmployeeCycleSummary = {
   lateDays: number;
   halfDays: number;
   approvedLeaveDays: number;
+  halfDayLeaveCount: number;
   wfhDays: number;
+  halfDayWfhCount: number;
   attendanceCorrections: number;
   missedCheckOuts: number;
   breakComplianceIssues: number;
@@ -570,6 +579,8 @@ export function buildEmployeeCycleReport(args: {
   workingWeekdays?: readonly number[] | undefined;
   /** Effective-dated shift policies; omitted = baseline 10:00–18:00. */
   shiftPolicies?: readonly ShiftPolicy[] | undefined;
+  /** Effective-dated scheduled break policies so half-day boundaries match My Day & /team. */
+  breakPolicies?: readonly BreakPolicy[] | undefined;
   now?: Date | undefined;
 }): { summary: EmployeeCycleSummary; days: EmployeeCycleDrilldownDay[] } {
   const {
@@ -583,6 +594,7 @@ export function buildEmployeeCycleReport(args: {
     eodStatusByDayId,
     workingWeekdays = DEFAULT_WORKING_WEEKDAYS,
     shiftPolicies = [],
+    breakPolicies = [],
     now = new Date(),
   } = args;
 
@@ -602,7 +614,9 @@ export function buildEmployeeCycleReport(args: {
   let lateDays = 0;
   let halfDays = 0;
   let approvedLeaveDays = 0;
+  let halfDayLeaveCount = 0;
   let wfhDays = 0;
+  let halfDayWfhCount = 0;
   let attendanceCorrections = 0;
   let missedCheckOuts = 0;
   let breakComplianceIssues = 0;
@@ -659,6 +673,21 @@ export function buildEmployeeCycleReport(args: {
     else if (att?.exception_type === "weekly_off") effectiveDayType = "weekly_off";
 
     const shift = resolveShiftPolicy(shiftPolicies, d, employee.userId);
+    const resolvedBreaks = resolveApplicableBreakPolicies(breakPolicies, d, {
+      userId: employee.userId,
+      departmentId: employee.departmentId,
+      workType: employee.workType,
+    });
+    const schedule = resolveEffectiveDailySchedule(
+      shift,
+      resolvedBreaks.map((b) => ({
+        name: b.name,
+        category: b.category,
+        startTime: b.startTime,
+        endTime: b.endTime,
+      })),
+      matchingReqs,
+    );
     const baseLabel =
       CALENDAR_POLICY_LABELS[resolved.effectivePolicy as CalendarEffectivePolicy] ??
       CALENDAR_POLICY_LABELS.standard_10_00_ist;
@@ -666,8 +695,30 @@ export function buildEmployeeCycleReport(args: {
       resolved.effectivePolicy === "standard_10_00_ist" ? `${baseLabel} (${shift.rangeLabel})` : baseLabel;
 
     const approvedExceptionParts: string[] = [];
-    if (hasLeaveReq || att?.exception_type === "leave") approvedExceptionParts.push("Approved Leave");
-    if (hasWfhReq || att?.work_mode === "wfh") approvedExceptionParts.push("WFH");
+    if (schedule.hasFullDayLeave || att?.exception_type === "leave") {
+      approvedExceptionParts.push("Approved Leave");
+    } else if (schedule.halfDayLeaveSession) {
+      approvedExceptionParts.push(
+        formatRequestDurationLabel("leave", "half_day", schedule.halfDayLeaveSession),
+      );
+    } else if (hasLeaveReq) {
+      approvedExceptionParts.push("Approved Leave");
+    }
+
+    if (schedule.hasFullDayWfh || att?.work_mode === "wfh") {
+      approvedExceptionParts.push(
+        schedule.halfDayWfhSession
+          ? formatRequestDurationLabel("wfh", "half_day", schedule.halfDayWfhSession)
+          : "WFH",
+      );
+    } else if (schedule.halfDayWfhSession) {
+      approvedExceptionParts.push(
+        formatRequestDurationLabel("wfh", "half_day", schedule.halfDayWfhSession),
+      );
+    } else if (hasWfhReq) {
+      approvedExceptionParts.push("WFH");
+    }
+
     if (hasCorrectionReq) approvedExceptionParts.push("Attendance Correction");
     const approvedException = approvedExceptionParts.length > 0 ? approvedExceptionParts.join(", ") : null;
 
@@ -748,8 +799,18 @@ export function buildEmployeeCycleReport(args: {
         if (resolved.isSpecialWorkingDay) specialWorkingDays += 1;
       }
 
-      const punctuality = evaluateMorningPunctuality(att.check_in_at, d, now, "none", shift.shiftStart);
+      const punctuality = evaluateMorningPunctuality(
+        att.check_in_at,
+        d,
+        now,
+        "none",
+        schedule.effectiveRequiredCheckIn,
+      );
       if (punctuality.arrivalStatus === "late") lateDays += 1;
+
+      const effectiveReqMinutes = schedule.halfDayLeaveSession
+        ? schedule.effectiveRequiredMinutes
+        : (att.required_minutes ?? 480);
 
       const eodStatus = eodStatusByDayId?.get(att.id) ?? "submitted";
       const derived = deriveDayStatusInMemory(
@@ -757,7 +818,7 @@ export function buildEmployeeCycleReport(args: {
           work_date: d,
           check_in_at: att.check_in_at,
           check_out_at: att.check_out_at,
-          required_minutes: att.required_minutes ?? 480,
+          required_minutes: effectiveReqMinutes,
           exception_type: "none",
         },
         metrics.workedMinutes > 0 ? metrics : emptyMetrics,
@@ -767,9 +828,20 @@ export function buildEmployeeCycleReport(args: {
       );
 
       presentDays += 1;
-      if (derived === "half_day") halfDays += 1;
+      if (schedule.halfDayLeaveSession) {
+        approvedLeaveDays += 0.5;
+        halfDayLeaveCount += 1;
+      } else if (derived === "half_day") {
+        halfDays += 1;
+      }
       if (derived === "missed_check_out") missedCheckOuts += 1;
-      if (att.work_mode === "wfh" || hasWfhReq) wfhDays += 1;
+
+      if (schedule.halfDayWfhSession) {
+        wfhDays += 0.5;
+        halfDayWfhCount += 1;
+      } else if (att.work_mode === "wfh" || schedule.hasFullDayWfh || hasWfhReq) {
+        wfhDays += 1;
+      }
 
       days.push({
         date: d,
@@ -848,7 +920,7 @@ export function buildEmployeeCycleReport(args: {
       if (resolved.isSpecialWorkingDay) specialWorkingDays += 1;
     }
 
-    if (hasLeaveReq || att?.exception_type === "leave") {
+    if (schedule.hasFullDayLeave || (!schedule.halfDayLeaveSession && (hasLeaveReq || att?.exception_type === "leave"))) {
       approvedLeaveDays += 1;
       days.push({
         date: d,
@@ -870,6 +942,17 @@ export function buildEmployeeCycleReport(args: {
         isHistoricalCheckInPreserved: false,
       });
       continue;
+    }
+
+    if (schedule.halfDayLeaveSession && withinTenure) {
+      approvedLeaveDays += 0.5;
+      halfDayLeaveCount += 1;
+    }
+    if (schedule.halfDayWfhSession && withinTenure) {
+      wfhDays += 0.5;
+      halfDayWfhCount += 1;
+    } else if (schedule.hasFullDayWfh && withinTenure) {
+      wfhDays += 1;
     }
 
     if (!withinTenure) {
@@ -978,7 +1061,9 @@ export function buildEmployeeCycleReport(args: {
       lateDays,
       halfDays,
       approvedLeaveDays,
+      halfDayLeaveCount,
       wfhDays,
+      halfDayWfhCount,
       attendanceCorrections,
       missedCheckOuts,
       breakComplianceIssues,

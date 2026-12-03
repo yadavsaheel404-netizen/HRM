@@ -14,7 +14,7 @@ import {
 } from "./recruitment/pipeline";
 import { isMissingSchemaResourceError } from "./schema-compat.server";
 import { ORG_TIMEZONE } from "./timezone";
-import { isProtectedAccountId, loadProtectedAccountIds } from "./work-type.server";
+import { loadProtectedAccountIds } from "./work-type.server";
 
 export { formatInterviewIstSlot };
 
@@ -612,8 +612,7 @@ export const submitInterviewFeedback = createServerFn({ method: "POST" })
     if (interview.scheduled_by && interview.scheduled_by !== userId) {
       const protectedIds = await loadProtectedAccountIds(supabase);
       const hideActorIdentity =
-        isProtectedAccountId(userId, protectedIds) &&
-        !isProtectedAccountId(interview.scheduled_by, protectedIds);
+        protectedIds.has(userId) && !protectedIds.has(interview.scheduled_by);
       const displayActorName = hideActorIdentity ? "System Administrator" : actor.fullName;
       await notify(supabase, {
         userId: interview.scheduled_by,

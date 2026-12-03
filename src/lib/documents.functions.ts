@@ -119,9 +119,9 @@ export const registerDocument = createServerFn({ method: "POST" })
 
     // Notify HR reviewers with direct deep link to Employee Profile -> Documents
     try {
-      const { isProtectedAccountId, loadProtectedAccountIds } = await import("./work-type.server");
+      const { loadProtectedAccountIds } = await import("./work-type.server");
       const protectedIds = await loadProtectedAccountIds(context.supabase);
-      if (!isProtectedAccountId(context.userId, protectedIds)) {
+      if (!protectedIds.has(context.userId)) {
         const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
         const { notify } = await import("./daily-queries.server");
         const [{ data: uploader }, { data: hrRoles }] = await Promise.all([

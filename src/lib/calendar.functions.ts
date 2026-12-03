@@ -50,7 +50,7 @@ const EXTENDED_CALENDAR_SELECT =
 const BASE_CALENDAR_SELECT =
   "id, calendar_date, kind, label, project_id, source, created_at";
 
-async function loadCalendarSettingsSafe(
+export async function loadCalendarSettingsSafe(
   supabase: LooseSupabase,
 ): Promise<{ settings: CalendarSettings; schemaReady: boolean }> {
   const { isMissingSchemaResourceError } = await import("./schema-compat.server");
@@ -84,7 +84,7 @@ async function loadCalendarSettingsSafe(
   };
 }
 
-async function loadCalendarOverridesSafe(
+export async function loadCalendarOverridesSafe(
   supabase: LooseSupabase,
   fromIso: string,
   toIso: string,
@@ -762,18 +762,20 @@ async function computeCycleDatasetForActor(
       .gte("work_date", cycle.startDate)
       .lte("work_date", cycle.endDate)
       .limit(5000),
-    supabaseAdmin
-      .from("requests")
-      .select("id, user_id, request_type, start_date, end_date, status")
-      .eq("status", "approved")
-      .lte("start_date", cycle.endDate)
-      .gte("end_date", cycle.startDate)
-      .limit(2000),
+    import("./requests/requests-schema.server").then(({ queryRequestsSafe }) =>
+      queryRequestsSafe(supabaseAdmin, (table, cols) =>
+        table
+          .select(cols)
+          .eq("status", "approved")
+          .lte("start_date", cycle.endDate)
+          .gte("end_date", cycle.startDate)
+          .limit(2000),
+      ),
+    ),
   ]);
 
   if (profilesRes.error) throw profilesRes.error;
   if (attRes.error) throw attRes.error;
-  if (reqRes.error) throw reqRes.error;
 
   type ProfileCycleRow = {
     id: string;
@@ -816,7 +818,7 @@ async function computeCycleDatasetForActor(
   }
 
   const reqByUser = new Map<string, EmployeeCycleApprovedRequest[]>();
-  for (const r of reqRes.data ?? []) {
+  for (const r of reqRes.rows ?? []) {
     const list = reqByUser.get(r.user_id) ?? [];
     list.push({
       id: r.id,
@@ -824,6 +826,8 @@ async function computeCycleDatasetForActor(
       start_date: r.start_date,
       end_date: r.end_date,
       status: r.status,
+      duration_type: r.duration_type,
+      half_day_session: r.half_day_session,
     });
     reqByUser.set(r.user_id, list);
   }
@@ -855,8 +859,14 @@ async function computeCycleDatasetForActor(
 
   const searchLower = args.search?.trim().toLowerCase() || "";
   const now = new Date();
-  const { loadShiftPolicies } = await import("./shift/shift-policy.server");
-  const { policies: shiftPolicies } = await loadShiftPolicies(supabase as unknown as LooseSupabase);
+  const [{ loadShiftPolicies }, { loadBreakPolicies }] = await Promise.all([
+    import("./shift/shift-policy.server"),
+    import("./breaks/break-policy.server"),
+  ]);
+  const [{ policies: shiftPolicies }, { policies: breakPolicies }] = await Promise.all([
+    loadShiftPolicies(supabase as unknown as LooseSupabase),
+    loadBreakPolicies(supabase as unknown as LooseSupabase),
+  ]);
 
   const reports: { summary: EmployeeCycleSummary; days: EmployeeCycleDrilldownDay[] }[] = [];
 
@@ -899,6 +909,7 @@ async function computeCycleDatasetForActor(
       eodStatusByDayId,
       workingWeekdays: settings.defaultWorkingWeekdays,
       shiftPolicies,
+      breakPolicies,
       now,
     });
 

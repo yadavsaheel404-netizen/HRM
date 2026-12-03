@@ -1,0 +1,119 @@
+/**
+ * Server-only safe query helpers for extended half-day request columns and
+ * attendance work-mode segments. Works seamlessly both BEFORE and AFTER
+ * `20261202100000_half_day_leave_and_wfh_requests.sql` is deployed.
+ */
+
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "@/integrations/supabase/types";
+import { isMissingSchemaResourceError } from "@/lib/schema-compat.server";
+import {
+  normalizeDurationType,
+  normalizeHalfDaySession,
+  type HalfDaySession,
+  type RequestDurationType,
+} from "./half-day";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type LooseClient = SupabaseClient<any>;
+
+export const BASE_REQUEST_SELECT =
+  "id, user_id, request_type, start_date, end_date, reason, day_id, requested_check_in, requested_check_out, status, routing_reason, submitted_at, decided_at, created_at";
+
+export const EXTENDED_REQUEST_SELECT =
+  `${BASE_REQUEST_SELECT}, duration_type, half_day_session, session_start_time, session_end_time, effective_shift_start, effective_shift_end`;
+
+export type SafeRequestRecord = {
+  id: string;
+  user_id: string;
+  request_type: string;
+  start_date: string;
+  end_date: string;
+  reason: string;
+  day_id: string | null;
+  requested_check_in: string | null;
+  requested_check_out: string | null;
+  status: string;
+  routing_reason: string | null;
+  submitted_at: string;
+  decided_at: string | null;
+  created_at: string;
+  duration_type: RequestDurationType;
+  half_day_session: HalfDaySession | null;
+  session_start_time: string | null;
+  session_end_time: string | null;
+  effective_shift_start: string | null;
+  effective_shift_end: string | null;
+};
+
+export function hydrateRequestRecord(raw: Record<string, unknown>): SafeRequestRecord {
+  return {
+    id: String(raw["id"]),
+    user_id: String(raw["user_id"]),
+    request_type: String(raw["request_type"]),
+    start_date: String(raw["start_date"]),
+    end_date: String(raw["end_date"]),
+    reason: String(raw["reason"] ?? ""),
+    day_id: (raw["day_id"] as string | null) ?? null,
+    requested_check_in: (raw["requested_check_in"] as string | null) ?? null,
+    requested_check_out: (raw["requested_check_out"] as string | null) ?? null,
+    status: String(raw["status"] ?? "pending"),
+    routing_reason: (raw["routing_reason"] as string | null) ?? null,
+    submitted_at: String(raw["submitted_at"] ?? raw["created_at"] ?? ""),
+    decided_at: (raw["decided_at"] as string | null) ?? null,
+    created_at: String(raw["created_at"] ?? ""),
+    duration_type: normalizeDurationType(raw["duration_type"]),
+    half_day_session: normalizeHalfDaySession(raw["half_day_session"]),
+    session_start_time: (raw["session_start_time"] as string | null) ?? null,
+    session_end_time: (raw["session_end_time"] as string | null) ?? null,
+    effective_shift_start: (raw["effective_shift_start"] as string | null) ?? null,
+    effective_shift_end: (raw["effective_shift_end"] as string | null) ?? null,
+  };
+}
+
+/**
+ * Selects from `public.requests` using the extended column set when available,
+ * gracefully falling back to base columns if the half-day migration hasn't run yet.
+ */
+export async function queryRequestsSafe(
+  client: SupabaseClient<Database> | LooseClient,
+  applyFilters: (query: any, selectCols: string) => any,
+): Promise<{ rows: SafeRequestRecord[]; hasHalfDayColumns: boolean }> {
+  const loose = client as unknown as LooseClient;
+  const extRes = await applyFilters(loose.from("requests"), EXTENDED_REQUEST_SELECT);
+  if (!extRes.error) {
+    return {
+      rows: ((extRes.data ?? []) as Record<string, unknown>[]).map(hydrateRequestRecord),
+      hasHalfDayColumns: true,
+    };
+  }
+  if (!isMissingSchemaResourceError(extRes.error)) {
+    throw extRes.error;
+  }
+
+  const baseRes = await applyFilters(loose.from("requests"), BASE_REQUEST_SELECT);
+  if (baseRes.error) throw baseRes.error;
+  return {
+    rows: ((baseRes.data ?? []) as Record<string, unknown>[]).map(hydrateRequestRecord),
+    hasHalfDayColumns: false,
+  };
+}
+
+/**
+ * Loads an employee's approved leave + wfh requests covering `workDate`.
+ */
+export async function loadApprovedRequestsForUserDate(
+  client: SupabaseClient<Database> | LooseClient,
+  userId: string,
+  workDate: string,
+): Promise<{ rows: SafeRequestRecord[]; hasHalfDayColumns: boolean }> {
+  return queryRequestsSafe(client, (table, cols) =>
+    table
+      .select(cols)
+      .eq("user_id", userId)
+      .eq("status", "approved")
+      .in("request_type", ["leave", "wfh"])
+      .lte("start_date", workDate)
+      .gte("end_date", workDate),
+  );
+}

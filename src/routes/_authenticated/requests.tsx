@@ -16,6 +16,14 @@ import {
   submitRequest,
 } from "@/lib/requests.functions";
 import { matchesRequestQueueTab, type RequestQueueTab } from "@/lib/request-routing";
+import {
+  formatRequestDurationLabel,
+  normalizeDurationType,
+  normalizeHalfDaySession,
+  type HalfDaySession,
+  type RequestDurationType,
+} from "@/lib/requests/half-day";
+import { formatTimeHm12 } from "@/lib/shift/shift-policy";
 import { REQUEST_STATUS_LABELS, REQUEST_TYPE_LABELS, optionsOf } from "@/lib/enums";
 import { todayIso } from "@/lib/timezone";
 import { PersonalizedBreakApprovalPanel } from "@/components/breaks/personalized-break-approval-panel";
@@ -207,14 +215,35 @@ function RequestsPage() {
       search.requestId ||
       (search.section ? `section-${search.section}` : null),
   );
+  const today = todayIso();
+  const [form, setForm] = useState<{
+    requestType: string;
+    durationType: RequestDurationType;
+    halfDaySession: HalfDaySession;
+    startDate: string;
+    endDate: string;
+    reason: string;
+  }>({
+    requestType: "leave",
+    durationType: "full_day",
+    halfDaySession: "first_half",
+    startDate: today,
+    endDate: today,
+    reason: "",
+  });
+
   const { data: routing } = useQuery({
-    queryKey: ["request-routing"],
-    queryFn: () => previewRequestRouting(),
+    queryKey: ["request-routing", form.startDate],
+    queryFn: () => previewRequestRouting({ data: { startDate: form.startDate } }),
     enabled: canSubmit,
   });
 
   const requestedQueueTab = normalizeQueueTab(search.queue);
   const [queueTab, setQueueTab] = useState<RequestQueueTab | null>(requestedQueueTab);
+  const [typeFilter, setTypeFilter] = useState<string>("all");
+  const [durationFilter, setDurationFilter] = useState<string>("all");
+  const [sessionFilter, setSessionFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
 
   useEffect(() => {
     if (requestedQueueTab) setQueueTab(requestedQueueTab);
@@ -261,24 +290,28 @@ function RequestsPage() {
 
   const visibleQueueRequests = useMemo(
     () =>
-      (queue?.requests ?? []).filter((r) =>
-        matchesRequestQueueTab({
-          tab: activeQueueTab,
-          requestStatus: r.status,
-          reportingAuth: r.reportingAuth,
-          hrAuth: r.hrAuth,
-        }),
-      ),
-    [queue, activeQueueTab],
+      (queue?.requests ?? []).filter((r) => {
+        if (
+          !matchesRequestQueueTab({
+            tab: activeQueueTab,
+            requestStatus: r.status,
+            reportingAuth: r.reportingAuth,
+            hrAuth: r.hrAuth,
+          })
+        ) {
+          return false;
+        }
+        if (typeFilter !== "all" && r.request_type !== typeFilter) return false;
+        const dur = normalizeDurationType((r as { duration_type?: string }).duration_type);
+        const sess = normalizeHalfDaySession((r as { half_day_session?: string }).half_day_session);
+        if (durationFilter !== "all" && dur !== durationFilter) return false;
+        if (sessionFilter !== "all" && sess !== sessionFilter) return false;
+        if (statusFilter !== "all" && r.status !== statusFilter) return false;
+        return true;
+      }),
+    [queue, activeQueueTab, typeFilter, durationFilter, sessionFilter, statusFilter],
   );
 
-  const today = todayIso();
-  const [form, setForm] = useState({
-    requestType: "leave",
-    startDate: today,
-    endDate: today,
-    reason: "",
-  });
   const [busy, setBusy] = useState(false);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [confirmCancel, setConfirmCancel] = useState<{
@@ -303,7 +336,18 @@ function RequestsPage() {
   async function submit() {
     setBusy(true);
     try {
-      const result = await submitRequest({ data: form });
+      const supportsHalfDay = form.requestType === "leave" || form.requestType === "wfh";
+      const durationType: RequestDurationType = supportsHalfDay ? form.durationType : "full_day";
+      const result = await submitRequest({
+        data: {
+          requestType: form.requestType,
+          durationType,
+          halfDaySession: durationType === "half_day" ? form.halfDaySession : null,
+          startDate: form.startDate,
+          endDate: durationType === "half_day" ? form.startDate : form.endDate,
+          reason: form.reason,
+        },
+      });
       toast.success(`Request submitted. ${result.routingReason}`);
       setForm({ ...form, reason: "" });
       await refresh();
@@ -373,7 +417,19 @@ function RequestsPage() {
                 ) : null}
                 {mine.map((request) => {
                   const typeLabel =
-                    REQUEST_TYPE_LABELS[request.request_type] ?? request.request_type;
+                    (REQUEST_TYPE_LABELS as Record<string, string>)[request.request_type] ??
+                    request.request_type;
+                  const durLabel = formatRequestDurationLabel(
+                    request.request_type,
+                    (request as { duration_type?: string | null }).duration_type,
+                    (request as { half_day_session?: string | null }).half_day_session,
+                  );
+                  const sessStart = (request as { session_start_time?: string | null }).session_start_time;
+                  const sessEnd = (request as { session_end_time?: string | null }).session_end_time;
+                  const sessionWindowText =
+                    sessStart && sessEnd
+                      ? `${formatTimeHm12(sessStart)} – ${formatTimeHm12(sessEnd)} IST`
+                      : null;
                   return (
                     <div
                       key={request.id}
@@ -381,14 +437,25 @@ function RequestsPage() {
                       className="space-y-2.5 rounded-md border p-3 text-sm"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="font-medium">
-                          {typeLabel} ·{" "}
-                          <span className="tabular-nums">
-                            {request.start_date} → {request.end_date}
-                          </span>
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-medium">
+                            {typeLabel} ·{" "}
+                            <span className="tabular-nums">
+                              {request.start_date === request.end_date
+                                ? request.start_date
+                                : `${request.start_date} → ${request.end_date}`}
+                            </span>
+                          </p>
+                          {(request.request_type === "leave" || request.request_type === "wfh") ? (
+                            <Badge variant="outline" className="text-[11px] font-normal">
+                              {durLabel}
+                              {sessionWindowText ? ` · ${sessionWindowText}` : ""}
+                            </Badge>
+                          ) : null}
+                        </div>
                         <Badge variant={requestBadgeVariant(request.status)}>
-                          {REQUEST_STATUS_LABELS[request.status] ?? request.status}
+                          {(REQUEST_STATUS_LABELS as Record<string, string>)[request.status] ??
+                            request.status}
                         </Badge>
                       </div>
                       <p className="text-muted-foreground">{request.reason}</p>
@@ -454,6 +521,57 @@ function RequestsPage() {
                     </TabsTrigger>
                   </TabsList>
                 </Tabs>
+
+                <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-4">
+                  <select
+                    aria-label="Filter by Request Type"
+                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={typeFilter}
+                    onChange={(e) => setTypeFilter(e.target.value)}
+                  >
+                    <option value="all">All Types</option>
+                    <option value="leave">Leave</option>
+                    <option value="wfh">Work From Home</option>
+                    <option value="attendance_correction">Correction</option>
+                  </select>
+                  <select
+                    aria-label="Filter by Duration"
+                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={durationFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setDurationFilter(val);
+                      if (val === "full_day") setSessionFilter("all");
+                    }}
+                  >
+                    <option value="all">Full &amp; Half Day</option>
+                    <option value="full_day">Full Day</option>
+                    <option value="half_day">Half Day</option>
+                  </select>
+                  <select
+                    aria-label="Filter by Session"
+                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={sessionFilter}
+                    onChange={(e) => setSessionFilter(e.target.value)}
+                    disabled={durationFilter === "full_day"}
+                  >
+                    <option value="all">All Sessions</option>
+                    <option value="first_half">First Half</option>
+                    <option value="second_half">Second Half</option>
+                  </select>
+                  <select
+                    aria-label="Filter by Status"
+                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="pending">Pending</option>
+                    <option value="approved">Approved</option>
+                    <option value="rejected">Rejected</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
+                </div>
               </CardHeader>
               <CardContent className="space-y-4">
                 {visibleQueueRequests.length === 0 ? (
@@ -467,7 +585,19 @@ function RequestsPage() {
                   const stage2 = approvals.find((a) => a.tier === "hr");
                   const person = request.profiles as { full_name?: string } | null;
                   const typeLabel =
-                    REQUEST_TYPE_LABELS[request.request_type] ?? request.request_type;
+                    (REQUEST_TYPE_LABELS as Record<string, string>)[request.request_type] ??
+                    request.request_type;
+                  const durLabel = formatRequestDurationLabel(
+                    request.request_type,
+                    (request as { duration_type?: string | null }).duration_type,
+                    (request as { half_day_session?: string | null }).half_day_session,
+                  );
+                  const sessStart = (request as { session_start_time?: string | null }).session_start_time;
+                  const sessEnd = (request as { session_end_time?: string | null }).session_end_time;
+                  const sessionWindowText =
+                    sessStart && sessEnd
+                      ? `${formatTimeHm12(sessStart)} – ${formatTimeHm12(sessEnd)} IST`
+                      : null;
 
                   return (
                     <div
@@ -477,16 +607,27 @@ function RequestsPage() {
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <p className="font-medium">
-                            {person?.full_name ?? "Employee"} · {typeLabel} ·{" "}
-                            <span className="tabular-nums">
-                              {request.start_date} → {request.end_date}
-                            </span>
-                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="font-medium">
+                              {person?.full_name ?? "Employee"} · {typeLabel} ·{" "}
+                              <span className="tabular-nums">
+                                {request.start_date === request.end_date
+                                  ? request.start_date
+                                  : `${request.start_date} → ${request.end_date}`}
+                              </span>
+                            </p>
+                            {(request.request_type === "leave" || request.request_type === "wfh") ? (
+                              <Badge variant="outline" className="text-[11px] font-normal">
+                                {durLabel}
+                                {sessionWindowText ? ` · ${sessionWindowText}` : ""}
+                              </Badge>
+                            ) : null}
+                          </div>
                           <p className="mt-0.5 text-xs text-muted-foreground">{request.reason}</p>
                         </div>
                         <Badge variant={requestBadgeVariant(request.status)}>
-                          {REQUEST_STATUS_LABELS[request.status] ?? request.status}
+                          {(REQUEST_STATUS_LABELS as Record<string, string>)[request.status] ??
+                            request.status}
                         </Badge>
                       </div>
 
@@ -745,7 +886,17 @@ function RequestsPage() {
                   id="request-type"
                   className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
                   value={form.requestType}
-                  onChange={(e) => setForm({ ...form, requestType: e.target.value })}
+                  onChange={(e) => {
+                    const nextType = e.target.value;
+                    setForm((prev) => ({
+                      ...prev,
+                      requestType: nextType,
+                      durationType:
+                        nextType === "leave" || nextType === "wfh"
+                          ? prev.durationType
+                          : "full_day",
+                    }));
+                  }}
                 >
                   {TYPE_OPTIONS.map((o) => (
                     <option key={o.value} value={o.value}>
@@ -754,26 +905,125 @@ function RequestsPage() {
                   ))}
                 </select>
               </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor="start-date">From</Label>
-                  <Input
-                    id="start-date"
-                    type="date"
-                    value={form.startDate}
-                    onChange={(e) => setForm({ ...form, startDate: e.target.value })}
-                  />
+
+              {(form.requestType === "leave" || form.requestType === "wfh") && (
+                <div className="space-y-2">
+                  <Label>Duration</Label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={form.durationType === "full_day" ? "default" : "outline"}
+                      onClick={() =>
+                        setForm((prev) => ({ ...prev, durationType: "full_day" }))
+                      }
+                    >
+                      Full Day
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={form.durationType === "half_day" ? "default" : "outline"}
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          durationType: "half_day",
+                          endDate: prev.startDate,
+                        }))
+                      }
+                    >
+                      Half Day
+                    </Button>
+                  </div>
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="end-date">To</Label>
-                  <Input
-                    id="end-date"
-                    type="date"
-                    value={form.endDate}
-                    onChange={(e) => setForm({ ...form, endDate: e.target.value })}
-                  />
+              )}
+
+              {(form.requestType === "leave" || form.requestType === "wfh") &&
+              form.durationType === "half_day" ? (
+                <>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="start-date">Date</Label>
+                    <Input
+                      id="start-date"
+                      type="date"
+                      value={form.startDate}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          startDate: e.target.value,
+                          endDate: e.target.value,
+                        }))
+                      }
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <Label>Half-Day Session (from org shift policy)</Label>
+                    <div className="grid grid-cols-1 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({ ...prev, halfDaySession: "first_half" }))
+                        }
+                        className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${
+                          form.halfDaySession === "first_half"
+                            ? "border-primary bg-primary/10 text-foreground"
+                            : "border-input bg-background text-muted-foreground hover:bg-muted/40"
+                        }`}
+                      >
+                        <p className="font-semibold text-foreground">First Half</p>
+                        <p className="tabular-nums text-[11px] text-muted-foreground">
+                          {routing?.halfDayWindows?.firstHalf.label ?? "Loading shift window…"}
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({ ...prev, halfDaySession: "second_half" }))
+                        }
+                        className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${
+                          form.halfDaySession === "second_half"
+                            ? "border-primary bg-primary/10 text-foreground"
+                            : "border-input bg-background text-muted-foreground hover:bg-muted/40"
+                        }`}
+                      >
+                        <p className="font-semibold text-foreground">Second Half</p>
+                        <p className="tabular-nums text-[11px] text-muted-foreground">
+                          {routing?.halfDayWindows?.secondHalf.label ?? "Loading shift window…"}
+                        </p>
+                      </button>
+                    </div>
+                    {routing?.halfDayWindows?.dividerBreak ? (
+                      <p className="text-[11px] text-muted-foreground">
+                        Split around {routing.halfDayWindows.dividerBreak.name} (
+                        {formatTimeHm12(routing.halfDayWindows.dividerBreak.startTime)} –{" "}
+                        {formatTimeHm12(routing.halfDayWindows.dividerBreak.endTime)} IST).
+                      </p>
+                    ) : null}
+                  </div>
+                </>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="start-date">From</Label>
+                    <Input
+                      id="start-date"
+                      type="date"
+                      value={form.startDate}
+                      onChange={(e) => setForm({ ...form, startDate: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="end-date">To</Label>
+                    <Input
+                      id="end-date"
+                      type="date"
+                      value={form.endDate}
+                      onChange={(e) => setForm({ ...form, endDate: e.target.value })}
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
               <div className="space-y-1.5">
                 <Label htmlFor="reason">Reason</Label>
                 <Textarea

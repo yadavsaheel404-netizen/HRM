@@ -4,11 +4,13 @@ import { useState } from "react";
 import { toast } from "sonner";
 import {
   AlarmClock,
+  ArrowLeftRight,
   CalendarDays,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Coffee,
+  Info,
   LogIn,
   LogOut,
   MapPin,
@@ -18,8 +20,16 @@ import {
   Trash2,
 } from "lucide-react";
 import { buildDaySlotsForShift, getVisibleDaySlots, slotKeyOf, slotRange, type DaySlot } from "@/lib/slots";
-import { readBrowserPosition, requiresLocation } from "@/lib/geo";
+import {
+  parseGeofenceErrorMessage,
+  readBrowserPosition,
+  requiresLocation,
+  GeofenceError,
+  type SerializedGeofenceFailure,
+} from "@/lib/geo";
+import { isSlotInsideApprovedLeave } from "@/lib/requests/half-day";
 import { requiresAllocationForCheckIn } from "@/lib/work-type";
+import { logClientGeofenceFailure } from "@/lib/attendance/manual-attendance.functions";
 import { AppShell } from "@/components/app-shell";
 import { actorQueryOptions, useActor } from "@/hooks/use-actor";
 import { useNotificationFocus } from "@/hooks/use-notification-focus";
@@ -50,6 +60,7 @@ import {
   saveTaskEntry,
   startBreak,
   submitTaskEntry,
+  switchWorkMode,
 } from "@/lib/daily.functions";
 import { getMyUpcomingCalendarHighlights } from "@/lib/calendar.functions";
 import { CALENDAR_KIND_LABELS } from "@/lib/calendar/company-calendar";
@@ -171,8 +182,8 @@ function MyDayPage() {
   );
   const queryClient = useQueryClient();
   const { data: day } = useSuspenseQuery({
-    queryKey: ["my-day"],
-    queryFn: () => getMyDay({ data: {} }),
+    queryKey: ["my-day", search.date ?? "today"],
+    queryFn: () => getMyDay({ data: search.date ? { date: search.date } : {} }),
   });
   const { data: calendarHighlights } = useQuery({
     queryKey: ["my-day-calendar-highlights"],
@@ -181,6 +192,8 @@ function MyDayPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [workMode, setWorkMode] = useState<WorkModeValue>("wfo");
   const [lateReason, setLateReason] = useState("");
+  const [locatingStatus, setLocatingStatus] = useState<string | null>(null);
+  const [geoFailure, setGeoFailure] = useState<SerializedGeofenceFailure | null>(null);
   const [entryForm, setEntryForm] = useState(() => ({
     allocationId: "",
     slotType: "flexible" as TaskSlotTypeValue,
@@ -214,7 +227,12 @@ function MyDayPage() {
   const [eodErrors, setEodErrors] = useState<string[]>([]);
   const [checkoutConfirmOpen, setCheckoutConfirmOpen] = useState(false);
 
-  const refresh = () => queryClient.invalidateQueries({ queryKey: ["my-day"] });
+  const refresh = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["my-day"] }),
+      queryClient.invalidateQueries({ queryKey: ["oversight"] }),
+    ]);
+  };
 
   async function run(key: string, fn: () => Promise<unknown>, success: string) {
     setBusy(key);
@@ -301,25 +319,103 @@ function MyDayPage() {
     );
   }
 
-  /** WFO check-in must prove the person is at a configured office. */
+  /** WFO check-in acquires a fresh multi-sample fix and distinguishes failure categories cleanly. */
   async function doCheckIn() {
-    let location: { latitude: number; longitude: number; accuracy?: number | null } | null = null;
+    if (busy === "check-in") return; // prevent rapid duplicate submissions
+    setGeoFailure(null);
+
+    let location: {
+      latitude: number;
+      longitude: number;
+      accuracy?: number | null;
+      timestamp?: number | null;
+      readingAgeMs?: number | null;
+    } | null = null;
+
     if (requiresLocation(workMode)) {
       setBusy("check-in");
+      setLocatingStatus("Verifying office location (sampling GPS & Wi-Fi accuracy)...");
+      try {
+        location = await readBrowserPosition({ sampleWindowMs: 5500 });
+      } catch (error) {
+        setLocatingStatus(null);
+        setBusy(null);
+        const category =
+          error instanceof GeofenceError ? error.category : "services_unavailable";
+        const message =
+          error instanceof Error ? error.message : "Location unavailable.";
+        setGeoFailure({
+          category,
+          message,
+          distanceMeters: null,
+          accuracyMeters: null,
+          readingAgeMs: null,
+          officeId: null,
+          officeName: null,
+          configuredRadiusMeters: null,
+          suggestHrAssistance: true,
+        });
+        void logClientGeofenceFailure({
+          data: {
+            failureCategory: category,
+            userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
+            platform: typeof navigator !== "undefined" ? navigator.platform : null,
+          },
+        }).catch(() => {});
+        toast.error(message);
+        return;
+      }
+      setLocatingStatus("Submitting verified coordinates...");
+    }
+
+    setBusy("check-in");
+    try {
+      await checkIn({ data: { workMode, lateReason, device: deviceInfo(), location } });
+      setGeoFailure(null);
+      setLocatingStatus(null);
+      toast.success("Checked in.");
+      await refresh();
+    } catch (error) {
+      setLocatingStatus(null);
+      const rawMsg = error instanceof Error ? error.message : "Could not check in.";
+      const parsed = parseGeofenceErrorMessage(rawMsg);
+      if (parsed) {
+        setGeoFailure(parsed);
+        toast.error(parsed.message);
+      } else {
+        toast.error(rawMsg);
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** Transition work mode mid-day (e.g. Half-Day WFH -> WFO) on the same attendance row. */
+  async function doSwitchWorkMode(nextMode: "wfo" | "wfh") {
+    let location: { latitude: number; longitude: number; accuracy?: number | null } | null = null;
+    if (nextMode === "wfo") {
+      setBusy("switch-mode");
       try {
         location = await readBrowserPosition();
       } catch (error) {
         setBusy(null);
-        toast.error(error instanceof Error ? error.message : "Location unavailable.");
+        toast.error(error instanceof Error ? error.message : "Location unavailable for WFO switch.");
         return;
       }
     }
     await run(
-      "check-in",
-      () => checkIn({ data: { workMode, lateReason, device: deviceInfo(), location } }),
-      "Checked in.",
+      "switch-mode",
+      () => switchWorkMode({ data: { workMode: nextMode, location } }),
+      nextMode === "wfo" ? "Switched to Work from office (location verified)." : "Switched to Work from home.",
     );
   }
+
+  const dailySchedule = (day as any).dailySchedule ?? null;
+  const workModeSegments = ((day as any).workModeSegments ?? []) as Array<{
+    mode: string;
+    started_at: string;
+    ended_at: string | null;
+  }>;
 
 
 
@@ -388,6 +484,17 @@ function MyDayPage() {
               ))}
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {/* Approved Half-Day Leave / Half-Day WFH Schedule Banner */}
+      {dailySchedule?.bannerSummary ? (
+        <div className="mb-4 flex items-start gap-2.5 rounded-lg border border-sky-300/60 bg-sky-50/70 px-3.5 py-2.5 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-200">
+          <Info className="mt-0.5 size-4 shrink-0 text-sky-600 dark:text-sky-400" />
+          <div className="space-y-0.5">
+            <p className="font-semibold">Approved Schedule Adjustment Today</p>
+            <p>{dailySchedule.bannerSummary}</p>
+          </div>
         </div>
       ) : null}
 
@@ -516,11 +623,82 @@ function MyDayPage() {
                   disabled={busy === "check-in" || (allocations.length === 0 && !checkInFree)}
                   onClick={doCheckIn}
                 >
-                  <LogIn className="mr-1.5 size-4" /> Check in
+                  <LogIn className="mr-1.5 size-4" />
+                  {busy === "check-in" ? "Verifying & checking in…" : "Check in"}
                 </Button>
+
+                {locatingStatus ? (
+                  <p className="text-xs text-muted-foreground flex items-center gap-2">
+                    <span className="inline-block size-2 rounded-full bg-primary animate-pulse" />
+                    {locatingStatus}
+                  </p>
+                ) : null}
+
+                {geoFailure ? (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-2"
+                  >
+                    <p className="font-semibold text-foreground">
+                      Office location verification issue ({geoFailure.category.replace(/_/g, " ")})
+                    </p>
+                    <p className="text-muted-foreground">{geoFailure.message}</p>
+                    {geoFailure.accuracyMeters != null || geoFailure.distanceMeters != null ? (
+                      <p className="text-[11px] tabular-nums text-muted-foreground">
+                        {geoFailure.accuracyMeters != null
+                          ? `Reported accuracy: ±${geoFailure.accuracyMeters} m`
+                          : ""}
+                        {geoFailure.accuracyMeters != null && geoFailure.distanceMeters != null
+                          ? " · "
+                          : ""}
+                        {geoFailure.distanceMeters != null && geoFailure.configuredRadiusMeters != null
+                          ? `Distance: ${Math.round(geoFailure.distanceMeters)} m (limit ${geoFailure.configuredRadiusMeters} m)`
+                          : ""}
+                      </p>
+                    ) : null}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy === "check-in"}
+                        onClick={doCheckIn}
+                      >
+                        Retry Location Check
+                      </Button>
+                      {geoFailure.suggestHrAssistance ? (
+                        <Button type="button" size="sm" variant="outline" asChild>
+                          <Link to="/requests">Request HR Assistance</Link>
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : (
               <div className="space-y-4">
+                {(day as { manualCorrectionMeta?: { isManualOverride: boolean; entrySourceLabel: string; manualCorrectedAt: string | null } | null }).manualCorrectionMeta?.isManualOverride ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
+                    <div className="space-y-0.5">
+                      <p className="font-semibold text-foreground">
+                        Source: {(day as any).manualCorrectionMeta.entrySourceLabel}
+                      </p>
+                      <p className="text-muted-foreground">
+                        Arrival: {day.arrival.label} · Recorded by authorized HR/Admin
+                        {(day as any).manualCorrectionMeta.manualCorrectedAt
+                          ? ` at ${timeOf((day as any).manualCorrectionMeta.manualCorrectedAt)} IST`
+                          : ""}
+                        .
+                      </p>
+                    </div>
+                    <Link
+                      to="/requests"
+                      className="text-[11px] font-medium text-primary underline underline-offset-2"
+                    >
+                      Need an adjustment?
+                    </Link>
+                  </div>
+                ) : null}
                 <div className={`grid gap-3 rounded-lg border border-border/70 bg-muted/20 p-3.5 text-xs ${canLogHourly || day.entries.length > 0 ? "grid-cols-2" : "grid-cols-2 sm:grid-cols-4"}`}>
                   <div>
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Checked In</span>
@@ -579,15 +757,52 @@ function MyDayPage() {
                     <span className="font-semibold">{metrics ? hhmm(metrics.workedMinutes) : ""} attended</span>
                   </div>
                 ) : (
-                  <Button
-                    variant="secondary"
-                    className="w-full sm:w-auto font-semibold"
-                    disabled={busy === "check-out"}
-                    onClick={() => setCheckoutConfirmOpen(true)}
-                  >
-                    <LogOut className="mr-1.5 size-4" /> Check out
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      className="w-full sm:w-auto font-semibold"
+                      disabled={busy === "check-out"}
+                      onClick={() => setCheckoutConfirmOpen(true)}
+                    >
+                      <LogOut className="mr-1.5 size-4" /> Check out
+                    </Button>
+                    {day.day?.work_mode === "wfo" && dailySchedule?.halfDayWfhSession ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={busy === "switch-mode"}
+                        onClick={() => void doSwitchWorkMode("wfh")}
+                      >
+                        <ArrowLeftRight className="mr-1.5 size-3.5" />
+                        Switch to WFH
+                      </Button>
+                    ) : day.day?.work_mode === "wfh" && !dailySchedule?.hasFullDayWfh ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={busy === "switch-mode"}
+                        onClick={() => void doSwitchWorkMode("wfo")}
+                      >
+                        <ArrowLeftRight className="mr-1.5 size-3.5" />
+                        Switch to Office (WFO)
+                      </Button>
+                    ) : null}
+                  </div>
                 )}
+
+                {workModeSegments.length > 1 ? (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <span className="font-medium text-foreground">Work modes today:</span>
+                    {workModeSegments.map((seg, i) => (
+                      <Badge key={`${seg.started_at}-${i}`} variant="outline" className="text-[10px]">
+                        {seg.mode.toUpperCase()} ({timeOf(seg.started_at)}
+                        {seg.ended_at ? ` – ${timeOf(seg.ended_at)}` : " – now"})
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
 
                 {(!canLogHourly && day.entries.length === 0) && (
                   <p className="text-xs text-muted-foreground flex items-center gap-1.5 pt-1">
@@ -636,8 +851,18 @@ function MyDayPage() {
                   (e) => slotKeyOf(e.started_at, e.ended_at, visibleSlots) === slot.key,
                 );
                 const locked = entry?.status === "approved";
-                // Whole slot is an automatically scheduled break: no production output required.
-                const breakOnly = slot.isScheduledBreakOnly && !entry;
+                // Whole slot is an automatically scheduled break or approved half-day leave: no output required.
+                const leaveCovered =
+                  !entry &&
+                  isSlotInsideApprovedLeave(
+                    slot.startMinutes,
+                    slot.endMinutes,
+                    dailySchedule?.leaveWindow ?? null,
+                  );
+                const breakOnly = (slot.isScheduledBreakOnly || leaveCovered) && !entry;
+                const noOutputLabel = leaveCovered
+                  ? "Approved Half-Day Leave — not required"
+                  : "Scheduled break — no output required";
                 const draft = slotDraft[slot.key] ?? {
                   allocationId: entry?.allocation_id ?? allocations[0]?.id ?? "",
                   assigned: entry?.units_assigned != null ? String(entry.units_assigned) : "",
@@ -663,7 +888,7 @@ function MyDayPage() {
                               {entry.status.replace("_", " ")}
                             </Badge>
                           ) : (
-                            <span className="text-xs text-muted-foreground">{breakOnly ? "Scheduled break — no output required" : "Not logged"}</span>
+                            <span className="text-xs text-muted-foreground">{breakOnly ? noOutputLabel : "Not logged"}</span>
                           )}
                         </div>
                         <div className="flex items-center gap-1.5 sm:col-start-5 sm:row-start-1">
@@ -673,7 +898,7 @@ function MyDayPage() {
                                 {entry.status.replace("_", " ")}
                               </Badge>
                             ) : (
-                              <span className="text-xs text-muted-foreground">{breakOnly ? "Scheduled break — no output required" : "Not logged"}</span>
+                              <span className="text-xs text-muted-foreground">{breakOnly ? noOutputLabel : "Not logged"}</span>
                             )}
                           </span>
                           <Button

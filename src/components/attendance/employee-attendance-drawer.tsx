@@ -188,10 +188,14 @@ export function EmployeeAttendanceDrawer({
                     <AlertTriangle className="size-3.5" />
                     Late by {row.minutesLate}m ({formatIstTime(row.checkInAt)})
                   </span>
+                ) : row.arrivalStatus === "on_leave" ? (
+                  <span className="inline-flex items-center gap-1 text-sky-600 font-medium">
+                    Approved Leave
+                  </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 text-rose-600 font-medium">
                     <AlertCircle className="size-3.5" />
-                    Missing Check-In
+                    {row.displayArrivalStatus}
                   </span>
                 )}
                 <span>·</span>
@@ -200,6 +204,46 @@ export function EmployeeAttendanceDrawer({
                 </span>
               </div>
             </div>
+
+            {(row.leaveStatusLabel ||
+              row.wfhStatusLabel ||
+              row.isManualOverride ||
+              row.projectCodes?.length > 0 ||
+              row.workModeSegments?.length > 1 ||
+              row.projectWorkMinutes != null) && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                {row.isManualOverride ? (
+                  <Badge variant="outline" className="border-primary/40 bg-primary/10 text-primary text-[10px]">
+                    {row.entrySourceLabel}
+                  </Badge>
+                ) : null}
+                {row.leaveStatusLabel ? (
+                  <Badge variant="outline" className="border-sky-300 bg-sky-50/70 text-sky-800 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300 text-[10px]">
+                    {row.leaveStatusLabel}
+                  </Badge>
+                ) : null}
+                {row.wfhStatusLabel ? (
+                  <Badge variant="outline" className="border-indigo-300 bg-indigo-50/70 text-indigo-800 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300 text-[10px]">
+                    {row.wfhStatusLabel}
+                  </Badge>
+                ) : null}
+                {row.projectCodes?.map((code) => (
+                  <Badge key={code} variant="secondary" className="font-mono text-[10px]">
+                    {code}
+                  </Badge>
+                ))}
+                {row.workModeSegments?.length > 1 ? (
+                  <Badge variant="outline" className="text-[10px]">
+                    Modes: {row.workModeSegments.map((s) => s.mode.toUpperCase()).join(" → ")}
+                  </Badge>
+                ) : null}
+                {row.projectWorkMinutes != null ? (
+                  <Badge variant="outline" className="text-[10px]">
+                    Project logged: {formatMinutesHuman(row.projectWorkMinutes)}
+                  </Badge>
+                ) : null}
+              </div>
+            )}
 
             {/* Navigation Tabs */}
             <Tabs value={activeTab} onValueChange={setActiveTab} className="mt-4">

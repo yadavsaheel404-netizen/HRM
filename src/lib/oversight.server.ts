@@ -2,6 +2,7 @@
 // is produced HERE, from the same Phase 3 primitives (attendance_day_metrics,
 // derive_attendance_status, computeTargetAchievement) — so an export can never
 // disagree with what a dashboard shows.
+import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import {
@@ -16,6 +17,29 @@ import { excludeProtectedAccounts } from "./work-type";
 import { loadProfileWorkTypes, loadProtectedAccountIds } from "./work-type.server";
 import { loadShiftPolicies } from "./shift/shift-policy.server";
 import { resolveShiftPolicy } from "./shift/shift-policy";
+import { loadBreakPolicies } from "./breaks/break-policy.server";
+import {
+  resolveApplicableBreakPolicies,
+  type ResolvedScheduledBreak,
+} from "./breaks/break-policy";
+import {
+  DEFAULT_CALENDAR_SETTINGS,
+  enumerateIsoDates,
+  resolveCalendarDay,
+  type CalendarDayKind,
+  type CalendarOverrideRecord,
+  type CalendarScopeType,
+  type CalendarSettings,
+} from "./calendar/company-calendar";
+import { isMissingSchemaResourceError } from "./schema-compat.server";
+import {
+  computeAttendanceSummary,
+  deduplicateAttendanceDayRows,
+  isEligibleActiveWorkforceProfile,
+  pickPrimaryRole,
+  type ActiveWorkforceMember,
+  type WorkforceSummary,
+} from "./attendance/attendance-summary";
 import {
   evaluateMorningPunctuality,
   evaluateBreakCompliance,
@@ -25,6 +49,24 @@ import {
   type BreakSummaryItem,
   type AttendanceTimelineEvent,
 } from "./attendance/attendance-monitoring";
+import {
+  resolveUserProjectsOnDate,
+  resolveProjectMembershipForRange,
+  type OversightProjectOption,
+  type ProjectAllocationLite,
+} from "./attendance/project-attendance";
+import {
+  resolveEffectiveDailySchedule,
+  type HalfDaySession,
+  type WorkModeSegment,
+} from "./requests/half-day";
+import {
+  formatEntrySourceLabel,
+  isManualOverrideSource,
+} from "./attendance/manual-attendance";
+import { queryRequestsSafe, type SafeRequestRecord } from "./requests/requests-schema.server";
+
+export type { ActiveWorkforceMember, OversightProjectOption, WorkforceSummary };
 
 type Client = SupabaseClient<Database>;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -93,13 +135,31 @@ export type OversightRow = {
   hasOverdueBreak: boolean;
   lunchBreak: BreakSummaryItem | null;
   shortBreak: BreakSummaryItem | null;
+  scheduledBreaksTaken: BreakSummaryItem[];
+  configuredScheduledBreaks: ResolvedScheduledBreak[];
   personalizedBreaks: BreakSummaryItem[];
+  isSyntheticUnrecorded?: boolean | undefined;
   // Timeline
   timeline: AttendanceTimelineEvent[];
   // Metrics & Targets
   metrics: DayMetrics;
   achievement: TargetAchievement;
   projectCode: string | null;
+  projectCodes: string[];
+  projectNames: string[];
+  selectedProjectName: string | null;
+  selectedProjectCode: string | null;
+  projectWorkMinutes: number | null;
+  leaveStatusLabel: string | null;
+  wfhStatusLabel: string | null;
+  halfDayLeaveSession: HalfDaySession | null;
+  halfDayWfhSession: HalfDaySession | null;
+  workModeSegments: WorkModeSegment[];
+  entrySource: string;
+  entrySourceLabel: string;
+  isManualOverride: boolean;
+  manualCorrectedAt: string | null;
+  manualCorrectionReason: string | null;
   eodStatus: string | null;
   eodReport: OversightEodReport | null;
   blockers: OversightBlocker[];
@@ -118,26 +178,7 @@ export type OversightFilter = {
   projectId?: string | null;
 };
 
-export type WorkforceSummary = {
-  // 8 Workforce KPI metrics
-  expectedTotal: number;
-  checkedInCount: number;
-  onTimeArrivals: number;
-  lateArrivals: number;
-  currentlyOnBreak: number;
-  overdueBreaks: number;
-  checkedOutCount: number;
-  missingCheckIns: number;
-  // Aggregated hours and numbers
-  days: number;
-  people: number;
-  workedHours: number;
-  uncoveredMinutes: number;
-  unitsCompleted: number;
-  avgAchievementPct: number | null;
-  byStatus: Record<string, number>;
-  problemDays: number;
-};
+// Roll-up summary types live in `./attendance/attendance-summary` so client & server share one definition.
 
 type Interval = { st: number; en: number };
 
@@ -299,19 +340,29 @@ export async function loadOversightRows(
   supabase: Client,
   filter: OversightFilter,
 ): Promise<OversightRow[]> {
-  let query = supabase
-    .from("attendance_days")
-    .select(
-      "id, user_id, work_date, work_mode, check_in_at, check_out_at, required_minutes, exception_type, location_status, location_distance_m, location_accuracy_m, location_latitude, location_longitude, office_locations(name)",
-    )
-    .gte("work_date", filter.from)
-    .lte("work_date", filter.to)
-    .order("work_date", { ascending: false })
-    .limit(500);
-  if (filter.userId) query = query.eq("user_id", filter.userId);
+  const baseAttSelect =
+    "id, user_id, work_date, work_mode, check_in_at, check_out_at, required_minutes, exception_type, exception_note, location_status, location_distance_m, location_accuracy_m, location_latitude, location_longitude, office_locations(name)";
+  const extAttSelect = `${baseAttSelect}, work_mode_segments, entry_source, manual_corrected_at, manual_corrected_by, manual_correction_reason, manual_correction_count`;
 
-  const { data: rawDays, error } = await query;
-  if (error) throw error;
+  const runAttQuery = async (cols: string) => {
+    let q = loose(supabase)
+      .from("attendance_days")
+      .select(cols)
+      .gte("work_date", filter.from)
+      .lte("work_date", filter.to)
+      .order("work_date", { ascending: false })
+      .limit(5000);
+    if (filter.userId) q = q.eq("user_id", filter.userId);
+    return await q;
+  };
+
+  let attRes = await runAttQuery(extAttSelect);
+  if (attRes.error && isMissingSchemaResourceError(attRes.error)) {
+    attRes = await runAttQuery(baseAttSelect);
+  }
+  if (attRes.error) throw attRes.error;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const rawDays = (attRes.data ?? []) as any[];
   if (!rawDays || rawDays.length === 0) return [];
 
   // Protected system-owner accounts never appear in oversight, dashboards,
@@ -320,8 +371,9 @@ export async function loadOversightRows(
     loadProtectedAccountIds(supabase),
     loadProfileWorkTypes(supabase, [...new Set(rawDays.map((d) => d.user_id))]),
   ]);
-  const days = excludeProtectedAccounts(rawDays, protectedIds);
-  if (days.length === 0) return [];
+  const nonProtectedDays = excludeProtectedAccounts(rawDays, protectedIds);
+  if (nonProtectedDays.length === 0) return [];
+  const { rows: days } = deduplicateAttendanceDayRows(nonProtectedDays);
 
   const dayIds = days.map((d) => d.id);
   const userIds = [...new Set(days.map((d) => d.user_id))];
@@ -353,10 +405,10 @@ export async function loadOversightRows(
         "day_id, project_id, allocation_id, started_at, ended_at, units_completed, units_approved, units_rejected, status, projects(code, hourly_task_target, daily_task_target, quality_target_pct, max_rejection_rate_pct), project_allocations(hours_per_day, daily_task_target, quality_target_pct, max_rejection_rate_pct)",
       )
       .in("day_id", dayIds),
-    // Select break_logs with all columns
+    // Select break_logs with dynamic break policy snapshot columns
     supabase
       .from("break_logs")
-      .select("id, day_id, user_id, category, started_at, ended_at, expected_end_at, allowed_minutes, overtime_seconds, return_status, break_request_id, is_legacy, note" as never)
+      .select("id, day_id, user_id, category, started_at, ended_at, expected_end_at, allowed_minutes, overtime_seconds, return_status, break_request_id, is_legacy, note, break_policy_name, break_policy_series_id, scheduled_start_at, scheduled_end_at" as never)
       .in("day_id", dayIds),
     // Select break_requests
     supabase
@@ -419,10 +471,16 @@ export async function loadOversightRows(
     });
   }
 
-  // Build roles lookup map
-  const roleMap = new Map<string, string>();
+  // Build roles lookup map using consistent primary role precedence (excluding super_admin)
+  const rolesByUser = new Map<string, string[]>();
   for (const r of rolesRes.data ?? []) {
-    roleMap.set(r.user_id, r.role);
+    const arr = rolesByUser.get(r.user_id) ?? [];
+    arr.push(r.role);
+    rolesByUser.set(r.user_id, arr);
+  }
+  const roleMap = new Map<string, string>();
+  for (const [uid, list] of rolesByUser) {
+    roleMap.set(uid, pickPrimaryRole(list));
   }
 
   // Build break requests map
@@ -471,6 +529,10 @@ export async function loadOversightRows(
     break_request_id?: string | null;
     is_legacy?: boolean | null;
     note?: string | null;
+    break_policy_name?: string | null;
+    break_policy_series_id?: string | null;
+    scheduled_start_at?: string | null;
+    scheduled_end_at?: string | null;
   };
 
   const breaksByDay = new Map<string, RawBreakRow[]>();
@@ -503,15 +565,26 @@ export async function loadOversightRows(
   const nowMs = Date.now();
   const today = todayIso(new Date(nowMs));
   const rows: OversightRow[] = [];
-  // Effective-dated shift policies: one authoritative lookup shared by every consumer.
-  const { policies: shiftPolicies } = await loadShiftPolicies(loose(supabase));
+  // Effective-dated shift & break policies: authoritative lookup shared across consumers.
+  const [{ policies: shiftPolicies }, { policies: breakPolicies }] = await Promise.all([
+    loadShiftPolicies(loose(supabase)),
+    loadBreakPolicies(loose(supabase)),
+  ]);
 
   for (const day of days) {
     const dayEntries = entriesByDay.get(day.id) ?? [];
     const scoped = dayEntries.filter(
       (e) => !filter.projectId || e.project_id === filter.projectId,
     );
-    if (filter.projectId && scoped.length === 0) continue;
+    const projectWorkMinutes = filter.projectId
+      ? Math.trunc(
+          scoped.reduce((sum, e) => {
+            if (!e.started_at || !e.ended_at) return sum;
+            const d = new Date(e.ended_at).getTime() - new Date(e.started_at).getTime();
+            return sum + (d > 0 ? d / 60_000 : 0);
+          }, 0),
+        )
+      : null;
 
     const dayBreaks = breaksByDay.get(day.id) ?? [];
     const dayBlockers = blockersByDay.get(day.id) ?? [];
@@ -550,7 +623,12 @@ export async function loadOversightRows(
       shift.shiftStart,
     );
 
-    // 4. Break compliance evaluation
+    // 4. Break compliance evaluation (dynamic across 0..N configured scheduled breaks)
+    const configuredScheduledBreaks = resolveApplicableBreakPolicies(breakPolicies, day.work_date, {
+      userId: day.user_id,
+      departmentId: profile?.departmentId ?? null,
+      workType: profile?.workType ?? null,
+    });
     const breaksWithRequests = dayBreaks.map((b) => ({
       ...b,
       break_requests: b.break_request_id ? breakRequestsMap.get(b.break_request_id) ?? null : null,
@@ -558,24 +636,27 @@ export async function loadOversightRows(
     const breakEval = evaluateBreakCompliance(breaksWithRequests, day.work_date, new Date(nowMs));
 
     const allBreakSummaryItems: BreakSummaryItem[] = [
-      breakEval.lunchBreak,
-      breakEval.shortBreak,
+      ...breakEval.scheduledBreaksTaken,
       ...breakEval.personalizedBreaks,
-    ].filter((item): item is BreakSummaryItem => Boolean(item));
+    ];
 
     const totalBreakMinutes = allBreakSummaryItems.reduce(
       (sum, item) => sum + item.durationMinutes,
       0,
     );
     const hasActiveBreak = Boolean(breakEval.openBreak);
-    const hasOverdueBreak =
-      breakEval.openBreak?.returnStatus === "overdue" || breakEval.totalBreakOvertimeMinutes > 0;
+    // Active overdue breaks only (completed late returns are tracked separately in breakOvertimeMinutes)
+    const hasOverdueBreak = breakEval.openBreak?.returnStatus === "overdue";
 
     let breakStatusSummary = "None";
-    if (breakEval.breakStatus === "on_lunch") breakStatusSummary = "On Lunch";
-    else if (breakEval.breakStatus === "on_short_break") breakStatusSummary = "On Short Break";
-    else if (breakEval.breakStatus === "on_personalized_break") breakStatusSummary = "On Break";
-    else if (breakEval.breakStatus === "overdue") breakStatusSummary = "Overdue Break";
+    if (breakEval.breakStatus === "overdue") breakStatusSummary = "Overdue Break";
+    else if (breakEval.openBreak) {
+      if (breakEval.openBreak.policyName) breakStatusSummary = `On ${breakEval.openBreak.policyName}`;
+      else if (breakEval.breakStatus === "on_lunch") breakStatusSummary = "On Lunch";
+      else if (breakEval.breakStatus === "on_short_break") breakStatusSummary = "On Short Break";
+      else if (breakEval.breakStatus === "on_personalized_break") breakStatusSummary = "On Personalized Break";
+      else breakStatusSummary = "On Break";
+    }
     else if (breakEval.breakStatus === "late_return") breakStatusSummary = "Late Return";
     else if (breakEval.breakStatus === "completed_on_time") breakStatusSummary = "Completed";
     else if (breakEval.breakStatus === "legacy") breakStatusSummary = "Legacy";
@@ -737,7 +818,10 @@ export async function loadOversightRows(
       hasOverdueBreak,
       lunchBreak: breakEval.lunchBreak,
       shortBreak: breakEval.shortBreak,
+      scheduledBreaksTaken: breakEval.scheduledBreaksTaken,
+      configuredScheduledBreaks,
       personalizedBreaks: breakEval.personalizedBreaks,
+      isSyntheticUnrecorded: false,
       // Timeline
       timeline,
       // Metrics & Targets
@@ -755,6 +839,36 @@ export async function loadOversightRows(
         },
       }),
       projectCode: projectTarget?.project_code ?? null,
+      projectCodes: projectTarget?.project_code ? [projectTarget.project_code] : [],
+      projectNames: [],
+      selectedProjectName: null,
+      selectedProjectCode: null,
+      projectWorkMinutes,
+      leaveStatusLabel: day.exception_type === "leave" ? "Approved Leave" : null,
+      wfhStatusLabel: day.work_mode === "wfh" ? "Approved WFH" : null,
+      halfDayLeaveSession: null,
+      halfDayWfhSession: null,
+      workModeSegments: Array.isArray(day.work_mode_segments)
+        ? (day.work_mode_segments as WorkModeSegment[])
+        : [],
+      entrySource:
+        day.entry_source ??
+        (day.work_mode === "wfo" && day.location_status === "verified"
+          ? "geofence_verified"
+          : day.work_mode === "wfh"
+            ? "wfh_authorized"
+            : "geofence_verified"),
+      entrySourceLabel: formatEntrySourceLabel(
+        day.entry_source ??
+          (day.work_mode === "wfo" && day.location_status === "verified"
+            ? "geofence_verified"
+            : day.work_mode === "wfh"
+              ? "wfh_authorized"
+              : "geofence_verified"),
+      ),
+      isManualOverride: isManualOverrideSource(day.entry_source),
+      manualCorrectedAt: day.manual_corrected_at ?? null,
+      manualCorrectionReason: day.manual_correction_reason ?? null,
       eodStatus,
       eodReport,
       blockers: formattedBlockers,
@@ -770,57 +884,722 @@ export async function loadOversightRows(
   return rows;
 }
 
-/** Roll-up used by the lead / admin / founder summary cards and workforce KPI strip. */
-export function summariseRows(rows: OversightRow[]): WorkforceSummary {
-  const people = new Set(rows.map((r) => r.userId));
-  const workedMinutes = rows.reduce((s, r) => s + r.metrics.workedMinutes, 0);
-  const uncovered = rows.reduce((s, r) => s + r.metrics.uncoveredMinutes, 0);
-  const units = rows.reduce((s, r) => s + r.achievement.unitsCompleted, 0);
-  const withPct = rows.filter((r) => r.achievement.dailyAchievementPct != null);
-  const avgAchievement =
-    withPct.length > 0
-      ? Math.round(
-        (withPct.reduce((s, r) => s + (r.achievement.dailyAchievementPct ?? 0), 0) /
-          withPct.length) *
-        10,
-      ) / 10
-      : null;
+/**
+ * Authoritative shared loader for active workforce attendance & monitoring.
+ * Combines eligible active workforce profiles (excluding Super Admin & inactive/relieved),
+ * attendance_days, approved leaves, company calendar overrides/weekly offs, and shift/break policies.
+ */
+async function loadActiveWorkforceForMonitoring(
+  protectedIds: ReadonlySet<string>,
+  scopedUserIds?: ReadonlySet<string> | null,
+  onlyUserId?: string | null,
+): Promise<ActiveWorkforceMember[]> {
+  const admin = supabaseAdmin as unknown as SupabaseClient<any>;
+  const [profilesRes, rolesRes] = await Promise.all([
+    admin
+      .from("profiles")
+      .select(
+        "id, full_name, employee_code, work_email, department_id, work_type, category, designation, employment_status, account_status, joining_date, departments(id, name)",
+      )
+      .eq("employment_status", "active")
+      .order("full_name", { ascending: true }),
+    admin.from("user_roles").select("user_id, role"),
+  ]);
 
-  const byStatus: Record<string, number> = {};
-  for (const row of rows) byStatus[row.status] = (byStatus[row.status] ?? 0) + 1;
+  if (profilesRes.error) throw profilesRes.error;
+  if (rolesRes.error) throw rolesRes.error;
 
-  // 8 Workforce KPI metrics
-  const checkedInCount = rows.filter((r) => r.checkInAt != null).length;
-  const onTimeArrivals = rows.filter((r) => r.arrivalStatus === "on_time").length;
-  const lateArrivals = rows.filter((r) => r.arrivalStatus === "late").length;
-  const currentlyOnBreak = rows.filter((r) => r.hasActiveBreak).length;
-  const overdueBreaks = rows.filter((r) => r.hasOverdueBreak || r.breakOvertimeMinutes > 0).length;
-  const checkedOutCount = rows.filter((r) => r.checkOutAt != null).length;
-  const missingCheckIns = rows.filter((r) => r.arrivalStatus === "missing_check_in").length;
-  const expectedTotal = people.size;
+  const rolesByUser = new Map<string, string[]>();
+  for (const r of (rolesRes.data ?? []) as Array<{ user_id: string; role: string }>) {
+    const arr = rolesByUser.get(r.user_id) ?? [];
+    arr.push(r.role);
+    rolesByUser.set(r.user_id, arr);
+  }
+
+  const members: ActiveWorkforceMember[] = [];
+  for (const p of (profilesRes.data ?? []) as Array<{
+    id: string;
+    full_name: string | null;
+    employee_code: string | null;
+    work_email: string | null;
+    department_id: string | null;
+    work_type: string | null;
+    category: string | null;
+    designation: string | null;
+    employment_status: string | null;
+    account_status: string | null;
+    joining_date: string | null;
+    departments?: { id?: string; name?: string } | null;
+  }>) {
+    if (!isEligibleActiveWorkforceProfile(p, protectedIds)) continue;
+    if (onlyUserId && p.id !== onlyUserId) continue;
+    if (scopedUserIds && !scopedUserIds.has(p.id)) continue;
+    const dept = p.departments as { id?: string; name?: string } | null;
+    members.push({
+      userId: p.id,
+      fullName: p.full_name?.trim() || "Unknown",
+      employeeCode: p.employee_code ?? null,
+      workEmail: p.work_email ?? null,
+      departmentId: p.department_id ?? null,
+      departmentName: dept?.name ?? null,
+      role: pickPrimaryRole(rolesByUser.get(p.id) ?? []),
+      workType: p.work_type ?? "operations",
+      category: p.category ?? "full_time",
+      designation: p.designation ?? null,
+      employmentStatus: p.employment_status ?? "active",
+      accountStatus: p.account_status ?? "active",
+      joiningDate: p.joining_date ?? null,
+    });
+  }
+
+  return members;
+}
+
+async function loadCalendarContextForOversight(
+  fromIso: string,
+  toIso: string,
+): Promise<{ settings: CalendarSettings; overrides: CalendarOverrideRecord[] }> {
+  const admin = supabaseAdmin as unknown as SupabaseClient<any>;
+  const [settingsRes, extOverridesRes] = await Promise.all([
+    admin.from("org_calendar_settings").select("*").eq("id", "default").maybeSingle(),
+    admin
+      .from("org_calendar_days")
+      .select(
+        "id, calendar_date, kind, label, reason, notes, scope_type, department_id, project_id, work_type, effective_policy, source, created_by, updated_by, updated_at, created_at",
+      )
+      .gte("calendar_date", fromIso)
+      .lte("calendar_date", toIso)
+      .order("calendar_date", { ascending: true })
+      .limit(500),
+  ]);
+
+  let settings: CalendarSettings = DEFAULT_CALENDAR_SETTINGS;
+  if (settingsRes.error) {
+    if (!isMissingSchemaResourceError(settingsRes.error)) throw settingsRes.error;
+  } else if (settingsRes.data) {
+    const d = settingsRes.data as Record<string, unknown>;
+    const weekdays = Array.isArray(d["default_working_weekdays"])
+      ? (d["default_working_weekdays"] as number[]).map(Number)
+      : [...DEFAULT_CALENDAR_SETTINGS.defaultWorkingWeekdays];
+    settings = {
+      defaultWorkingWeekdays: weekdays.length > 0 ? weekdays : [1, 2, 3, 4, 5],
+      cycleStartDay: 27,
+      cycleEndDay: 26,
+      defaultShiftStartIst: String(d["default_shift_start_ist"] ?? "10:00"),
+      timezone: "Asia/Kolkata",
+    };
+  }
+
+  let rawOverrides: Array<Record<string, unknown>> = [];
+  if (extOverridesRes.error) {
+    if (!isMissingSchemaResourceError(extOverridesRes.error)) throw extOverridesRes.error;
+    const baseRes = await admin
+      .from("org_calendar_days")
+      .select("id, calendar_date, kind, label, project_id, source, created_at")
+      .gte("calendar_date", fromIso)
+      .lte("calendar_date", toIso)
+      .order("calendar_date", { ascending: true })
+      .limit(500);
+    if (!baseRes.error) {
+      rawOverrides = (baseRes.data ?? []) as Array<Record<string, unknown>>;
+    }
+  } else {
+    rawOverrides = (extOverridesRes.data ?? []) as Array<Record<string, unknown>>;
+  }
+
+  const overrides: CalendarOverrideRecord[] = rawOverrides.map((r) => ({
+    id: String(r["id"]),
+    calendarDate: String(r["calendar_date"]),
+    kind: (r["kind"] as CalendarDayKind) ?? "working_day",
+    label: (r["label"] as string | null) ?? null,
+    reason: (r["reason"] as string | null) ?? null,
+    notes: (r["notes"] as string | null) ?? null,
+    scopeType: (r["scope_type"] as CalendarScopeType) ?? "organization",
+    departmentId: (r["department_id"] as string | null) ?? null,
+    projectId: (r["project_id"] as string | null) ?? null,
+    workType: (r["work_type"] as string | null) ?? null,
+    effectivePolicy: String(r["effective_policy"] ?? "standard_10_00_ist"),
+    source: String(r["source"] ?? "manual"),
+    updatedBy: (r["updated_by"] as string | null) ?? null,
+    updatedByName: null,
+    updatedAt: (r["updated_at"] as string | null) ?? null,
+    createdAt: (r["created_at"] as string | null) ?? null,
+  }));
+
+  return { settings, overrides };
+}
+
+async function loadProjectAttendanceContext(
+  allEligibleIds: ReadonlySet<string>,
+  referenceDate: string,
+): Promise<{
+  projects: OversightProjectOption[];
+  allocations: ProjectAllocationLite[];
+}> {
+  const admin = supabaseAdmin as unknown as SupabaseClient<any>;
+
+  const projExtendedRes = await admin
+    .from("projects")
+    .select("id, name, code, status, client_name, effective_completion_date, completed_at, deleted_at, updated_at")
+    .order("name", { ascending: true });
+
+  let rawProjects: Array<Record<string, unknown>> = [];
+  if (!projExtendedRes.error) {
+    rawProjects = (projExtendedRes.data ?? []) as Array<Record<string, unknown>>;
+  } else if (isMissingSchemaResourceError(projExtendedRes.error)) {
+    const baseProjRes = await admin
+      .from("projects")
+      .select("id, name, code, status, client_name, created_at")
+      .order("name", { ascending: true });
+    if (baseProjRes.error) throw baseProjRes.error;
+    rawProjects = (baseProjRes.data ?? []) as Array<Record<string, unknown>>;
+  } else {
+    throw projExtendedRes.error;
+  }
+
+  const projectMap = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      code: string | null;
+      status: string;
+      clientName: string | null;
+      effectiveCompletionDate: string | null;
+      completedAt: string | null;
+      updatedAt: string | null;
+    }
+  >();
+
+  for (const p of rawProjects) {
+    if (p["deleted_at"]) continue;
+    const status = String(p["status"] ?? "active");
+    if (status === "draft") continue;
+    const id = String(p["id"]);
+    projectMap.set(id, {
+      id,
+      name: String(p["name"] ?? "Unnamed Project"),
+      code: (p["code"] as string | null) ?? null,
+      status,
+      clientName: (p["client_name"] as string | null) ?? null,
+      effectiveCompletionDate: (p["effective_completion_date"] as string | null) ?? null,
+      completedAt: (p["completed_at"] as string | null) ?? null,
+      updatedAt: (p["updated_at"] as string | null) ?? null,
+    });
+  }
+
+  const allocRes = await admin
+    .from("project_allocations")
+    .select("user_id, project_id, start_date, end_date, status, ended_at");
+  if (allocRes.error && !isMissingSchemaResourceError(allocRes.error)) {
+    throw allocRes.error;
+  }
+
+  const allocations: ProjectAllocationLite[] = [];
+  const activeCountByProject = new Map<string, Set<string>>();
+
+  for (const raw of (allocRes.data ?? []) as Array<Record<string, unknown>>) {
+    const userId = String(raw["user_id"] ?? "");
+    const projectId = String(raw["project_id"] ?? "");
+    const proj = projectMap.get(projectId);
+    if (!proj || !userId || !allEligibleIds.has(userId)) continue;
+
+    const alloc: ProjectAllocationLite = {
+      userId,
+      projectId,
+      projectName: proj.name,
+      projectCode: proj.code,
+      projectStatus: proj.status,
+      startDate: String(raw["start_date"] ?? "2000-01-01"),
+      endDate: (raw["end_date"] as string | null) ?? null,
+      status: String(raw["status"] ?? "active"),
+      endedAt: (raw["ended_at"] as string | null) ?? null,
+      effectiveCompletionDate: proj.effectiveCompletionDate,
+      completedAt: proj.completedAt,
+      projectUpdatedAt: proj.updatedAt,
+    };
+    allocations.push(alloc);
+
+    if (
+      proj.status === "active" &&
+      raw["status"] !== "ended" &&
+      (!alloc.endDate || alloc.endDate >= referenceDate) &&
+      alloc.startDate <= referenceDate
+    ) {
+      const set = activeCountByProject.get(projectId) ?? new Set<string>();
+      set.add(userId);
+      activeCountByProject.set(projectId, set);
+    }
+  }
+
+  const statusOrder: Record<string, number> = {
+    active: 0,
+    on_hold: 1,
+    completed: 2,
+    archived: 3,
+  };
+
+  const projects: OversightProjectOption[] = Array.from(projectMap.values())
+    .sort((a, b) => {
+      const sa = statusOrder[a.status] ?? 9;
+      const sb = statusOrder[b.status] ?? 9;
+      if (sa !== sb) return sa - sb;
+      return a.name.localeCompare(b.name);
+    })
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      code: p.code,
+      status: p.status,
+      clientName: p.clientName,
+      effectiveCompletionDate: p.effectiveCompletionDate,
+      activeMemberCount: activeCountByProject.get(p.id)?.size ?? 0,
+    }));
+
+  return { projects, allocations };
+}
+
+async function loadApprovedRequestsForRange(
+  fromIso: string,
+  toIso: string,
+  eligibleUserIds: ReadonlySet<string>,
+): Promise<{
+  approvedLeaveKeys: Set<string>;
+  approvedHalfDayLeaveKeys: Set<string>;
+  approvedHalfDayWfhKeys: Set<string>;
+  approvedFullDayWfhKeys: Set<string>;
+  requestsByUserDate: Map<string, SafeRequestRecord[]>;
+}> {
+  const approvedLeaveKeys = new Set<string>();
+  const approvedHalfDayLeaveKeys = new Set<string>();
+  const approvedHalfDayWfhKeys = new Set<string>();
+  const approvedFullDayWfhKeys = new Set<string>();
+  const requestsByUserDate = new Map<string, SafeRequestRecord[]>();
+
+  if (eligibleUserIds.size === 0) {
+    return {
+      approvedLeaveKeys,
+      approvedHalfDayLeaveKeys,
+      approvedHalfDayWfhKeys,
+      approvedFullDayWfhKeys,
+      requestsByUserDate,
+    };
+  }
+
+  const admin = supabaseAdmin as unknown as SupabaseClient<any>;
+  const { rows } = await queryRequestsSafe(admin, (table, cols) =>
+    table
+      .select(cols)
+      .in("request_type", ["leave", "wfh"])
+      .eq("status", "approved")
+      .lte("start_date", toIso)
+      .gte("end_date", fromIso),
+  );
+
+  for (const r of rows) {
+    if (!eligibleUserIds.has(r.user_id)) continue;
+    const clippedFrom = r.start_date > fromIso ? r.start_date : fromIso;
+    const clippedTo = r.end_date < toIso ? r.end_date : toIso;
+    for (const d of enumerateIsoDates(clippedFrom, clippedTo)) {
+      const key = `${r.user_id}|${d}`;
+      const list = requestsByUserDate.get(key) ?? [];
+      list.push(r);
+      requestsByUserDate.set(key, list);
+
+      if (r.request_type === "leave") {
+        if (r.duration_type === "half_day" && r.half_day_session) {
+          approvedHalfDayLeaveKeys.add(key);
+        } else {
+          approvedLeaveKeys.add(key);
+        }
+      } else if (r.request_type === "wfh") {
+        if (r.duration_type === "half_day" && r.half_day_session) {
+          approvedHalfDayWfhKeys.add(key);
+        } else {
+          approvedFullDayWfhKeys.add(key);
+        }
+      }
+    }
+  }
 
   return {
-    expectedTotal,
-    checkedInCount,
-    onTimeArrivals,
-    lateArrivals,
-    currentlyOnBreak,
-    overdueBreaks,
-    checkedOutCount,
-    missingCheckIns,
-    days: rows.length,
-    people: people.size,
-    workedHours: Math.round((workedMinutes / 60) * 10) / 10,
-    uncoveredMinutes: uncovered,
-    unitsCompleted: units,
-    avgAchievementPct: avgAchievement,
-    byStatus,
-    problemDays: rows.filter(
-      (r) =>
-        r.status === "review_required" ||
-        r.status === "missed_check_out" ||
-        r.status === "half_day" ||
-        r.status === "present_hours_incomplete",
-    ).length,
+    approvedLeaveKeys,
+    approvedHalfDayLeaveKeys,
+    approvedHalfDayWfhKeys,
+    approvedFullDayWfhKeys,
+    requestsByUserDate,
   };
+}
+
+export type OversightMonitoringPayload = {
+  rows: OversightRow[];
+  summary: WorkforceSummary;
+  eligibleMembers: ActiveWorkforceMember[];
+  availableProjects: OversightProjectOption[];
+  selectedProject: OversightProjectOption | null;
+  projectMemberDateKeys: string[] | null;
+  approvedLeaveKeys: string[];
+  approvedHalfDayLeaveKeys: string[];
+  approvedHalfDayWfhKeys: string[];
+  approvedFullDayWfhKeys: string[];
+  calendarSettings: CalendarSettings;
+  calendarOverrides: CalendarOverrideRecord[];
+};
+
+export async function loadOversightMonitoring(
+  supabase: Client,
+  filter: OversightFilter,
+  options?: {
+    scopedUserIds?: ReadonlySet<string> | null;
+    includeUnrecordedSingleDay?: boolean;
+  },
+): Promise<OversightMonitoringPayload> {
+  const now = new Date();
+  const today = todayIso(now);
+  const protectedIds = await loadProtectedAccountIds(supabase);
+
+  const [
+    rawRows,
+    allEligibleMembers,
+    calendarCtx,
+    { policies: shiftPolicies },
+    { policies: breakPolicies },
+  ] = await Promise.all([
+    loadOversightRows(supabase, filter),
+    loadActiveWorkforceForMonitoring(
+      protectedIds,
+      options?.scopedUserIds ?? null,
+      filter.userId ?? null,
+    ),
+    loadCalendarContextForOversight(filter.from, filter.to),
+    loadShiftPolicies(loose(supabase)),
+    loadBreakPolicies(loose(supabase)),
+  ]);
+
+  const allEligibleIds = new Set(allEligibleMembers.map((m) => m.userId));
+  const datesInRange = enumerateIsoDates(filter.from, filter.to);
+
+  const [projectCtx, reqCtx] = await Promise.all([
+    loadProjectAttendanceContext(allEligibleIds, filter.to),
+    loadApprovedRequestsForRange(filter.from, filter.to, allEligibleIds),
+  ]);
+
+  // Scope availableProjects cleanly: if supervisor-scoped, include projects touching any scoped user.
+  const availableProjects = options?.scopedUserIds
+    ? projectCtx.projects.filter((p) =>
+        projectCtx.allocations.some(
+          (a) => a.projectId === p.id && options.scopedUserIds!.has(a.userId),
+        ),
+      )
+    : projectCtx.projects;
+
+  const selectedProject = filter.projectId
+    ? (projectCtx.projects.find((p) => p.id === filter.projectId) ?? null)
+    : null;
+
+  let eligibleMembers = allEligibleMembers;
+  let projectMemberDateKeys: Set<string> | null = null;
+
+  if (filter.projectId) {
+    const resolvedMembership = resolveProjectMembershipForRange(
+      projectCtx.allocations,
+      filter.projectId,
+      datesInRange,
+      allEligibleIds,
+    );
+    projectMemberDateKeys = resolvedMembership.memberDateKeys;
+    eligibleMembers = allEligibleMembers.filter((m) => resolvedMembership.memberIds.has(m.userId));
+  }
+
+  const eligibleMap = new Map(eligibleMembers.map((m) => [m.userId, m]));
+  const userProjectsTodayMap = resolveUserProjectsOnDate(projectCtx.allocations, filter.to);
+
+  let ineligibleCheckInsExcluded = 0;
+  const rows: OversightRow[] = [];
+  const presentKeys = new Set<string>();
+
+  for (const row of rawRows) {
+    const key = `${row.userId}|${row.workDate}`;
+    if (!eligibleMap.has(row.userId) || (projectMemberDateKeys && !projectMemberDateKeys.has(key))) {
+      if (row.checkInAt != null) ineligibleCheckInsExcluded += 1;
+      continue;
+    }
+
+    presentKeys.add(key);
+
+    const shift = resolveShiftPolicy(shiftPolicies, row.workDate, row.userId);
+    const dayApprovedReqs = reqCtx.requestsByUserDate.get(key) ?? [];
+    const effectiveSchedule = resolveEffectiveDailySchedule(
+      shift,
+      row.configuredScheduledBreaks.map((b) => ({
+        name: b.name,
+        category: b.category,
+        startTime: b.startTime,
+        endTime: b.endTime,
+      })),
+      dayApprovedReqs,
+    );
+
+    const memberProjects = resolveUserProjectsOnDate(projectCtx.allocations, row.workDate).get(row.userId) ?? [];
+    const projectCodes = memberProjects.map((p) => p.code || p.name);
+    const projectNames = memberProjects.map((p) => p.name);
+
+    const wfhStatusLabel =
+      effectiveSchedule.wfhStatusLabel ??
+      (row.workMode === "wfh"
+        ? "Approved WFH"
+        : row.workModeSegments.some((s) => s.mode === "wfh")
+          ? "Mixed WFH / WFO"
+          : null);
+
+    // Re-evaluate punctuality against effectiveRequiredCheckIn (e.g. Second Half start for First Half Leave)
+    const effectiveException = effectiveSchedule.hasFullDayLeave
+      ? "leave"
+      : row.arrivalStatus === "holiday"
+        ? "holiday"
+        : row.arrivalStatus === "weekly_off"
+          ? "weekly_off"
+          : "none";
+
+    const punctuality = evaluateMorningPunctuality(
+      row.checkInAt,
+      row.workDate,
+      now,
+      effectiveException,
+      effectiveSchedule.effectiveRequiredCheckIn,
+    );
+
+    const adjustedRequiredMinutes = effectiveSchedule.halfDayLeaveSession
+      ? effectiveSchedule.effectiveRequiredMinutes
+      : row.requiredMinutes;
+
+    const updatedStatus =
+      row.checkInAt == null && effectiveSchedule.hasFullDayLeave
+        ? "on_leave"
+        : row.status;
+
+    rows.push({
+      ...row,
+      requiredMinutes: adjustedRequiredMinutes,
+      status: updatedStatus,
+      arrivalStatus: punctuality.arrivalStatus,
+      minutesLate: punctuality.minutesLate,
+      scheduledCheckInIst: punctuality.scheduledTimeIst,
+      scheduledShiftEndIst: effectiveSchedule.effectiveShiftEndLabel,
+      displayArrivalStatus: punctuality.displayLabel,
+      projectCodes: projectCodes.length > 0 ? projectCodes : row.projectCodes,
+      projectNames,
+      selectedProjectName: selectedProject?.name ?? null,
+      selectedProjectCode: selectedProject?.code ?? null,
+      leaveStatusLabel: effectiveSchedule.leaveStatusLabel,
+      wfhStatusLabel,
+      halfDayLeaveSession: effectiveSchedule.halfDayLeaveSession,
+      halfDayWfhSession: effectiveSchedule.halfDayWfhSession,
+    });
+  }
+
+  const isSingleDay = filter.from === filter.to;
+  if (isSingleDay && options?.includeUnrecordedSingleDay !== false) {
+    const workDate = filter.from;
+    for (const member of eligibleMembers) {
+      const key = `${member.userId}|${workDate}`;
+      if (projectMemberDateKeys && !projectMemberDateKeys.has(key)) continue;
+      if (presentKeys.has(key)) continue;
+
+      const cal = resolveCalendarDay(
+        workDate,
+        calendarCtx.overrides,
+        { departmentId: member.departmentId, workType: member.workType },
+        calendarCtx.settings.defaultWorkingWeekdays,
+      );
+      const dayApprovedReqs = reqCtx.requestsByUserDate.get(key) ?? [];
+      const configuredScheduledBreaks = resolveApplicableBreakPolicies(breakPolicies, workDate, {
+        userId: member.userId,
+        departmentId: member.departmentId,
+        workType: member.workType,
+      });
+      const shift = resolveShiftPolicy(shiftPolicies, workDate, member.userId);
+      const effectiveSchedule = resolveEffectiveDailySchedule(
+        shift,
+        configuredScheduledBreaks.map((b) => ({
+          name: b.name,
+          category: b.category,
+          startTime: b.startTime,
+          endTime: b.endTime,
+        })),
+        dayApprovedReqs,
+      );
+
+      const exceptionType = effectiveSchedule.hasFullDayLeave
+        ? "leave"
+        : cal.effectiveKind === "holiday"
+          ? "holiday"
+          : cal.effectiveKind === "weekly_off"
+            ? "weekly_off"
+            : "none";
+
+      const punctuality = evaluateMorningPunctuality(
+        null,
+        workDate,
+        now,
+        exceptionType,
+        effectiveSchedule.effectiveRequiredCheckIn,
+      );
+
+      const memberProjects = userProjectsTodayMap.get(member.userId) ?? [];
+
+      rows.push({
+        dayId: `unrecorded:${member.userId}:${workDate}`,
+        userId: member.userId,
+        fullName: member.fullName,
+        employeeCode: member.employeeCode,
+        workEmail: member.workEmail,
+        departmentId: member.departmentId,
+        departmentName: member.departmentName,
+        role: member.role,
+        workType: member.workType,
+        category: member.category,
+        designation: member.designation,
+        workDate,
+        workMode: "unrecorded",
+        checkInAt: null,
+        checkOutAt: null,
+        requiredMinutes:
+          exceptionType === "none" ? effectiveSchedule.effectiveRequiredMinutes : 0,
+        status:
+          exceptionType === "leave"
+            ? "on_leave"
+            : exceptionType === "holiday"
+              ? "holiday"
+              : exceptionType === "weekly_off"
+                ? "weekly_off"
+                : "absent",
+        arrivalStatus: punctuality.arrivalStatus,
+        minutesLate: 0,
+        scheduledCheckInIst: punctuality.scheduledTimeIst,
+        scheduledShiftEndIst: effectiveSchedule.effectiveShiftEndLabel,
+        shiftSource: shift.source,
+        displayArrivalStatus: punctuality.displayLabel,
+        breaks: [],
+        breakStatus: "not_started",
+        breakStatusSummary: "None",
+        totalBreakMinutes: 0,
+        breakOvertimeMinutes: 0,
+        hasActiveBreak: false,
+        hasOverdueBreak: false,
+        lunchBreak: null,
+        shortBreak: null,
+        scheduledBreaksTaken: [],
+        configuredScheduledBreaks,
+        personalizedBreaks: [],
+        isSyntheticUnrecorded: true,
+        timeline: [],
+        metrics: EMPTY_METRICS,
+        achievement: computeTargetAchievement({
+          taskMinutes: 0,
+          unitsCompleted: 0,
+          unitsApproved: null,
+          unitsRejected: null,
+          targets: {
+            hourlyTarget: null,
+            dailyTarget: null,
+            qualityTargetPct: null,
+            maxRejectionRatePct: null,
+          },
+        }),
+        projectCode: selectedProject?.code ?? memberProjects[0]?.code ?? null,
+        projectCodes: memberProjects.map((p) => p.code || p.name),
+        projectNames: memberProjects.map((p) => p.name),
+        selectedProjectName: selectedProject?.name ?? null,
+        selectedProjectCode: selectedProject?.code ?? null,
+        projectWorkMinutes: filter.projectId ? 0 : null,
+        leaveStatusLabel: effectiveSchedule.leaveStatusLabel,
+        wfhStatusLabel: effectiveSchedule.wfhStatusLabel,
+        halfDayLeaveSession: effectiveSchedule.halfDayLeaveSession,
+        halfDayWfhSession: effectiveSchedule.halfDayWfhSession,
+        workModeSegments: [],
+        entrySource: "geofence_verified",
+        entrySourceLabel: "Not Recorded",
+        isManualOverride: false,
+        manualCorrectedAt: null,
+        manualCorrectionReason: null,
+        eodStatus: null,
+        eodReport: null,
+        blockers: [],
+        locationStatus: "not_required",
+        locationDistanceM: null,
+        locationAccuracyM: null,
+        locationLatitude: null,
+        locationLongitude: null,
+        officeName: null,
+      });
+    }
+  }
+
+  const summary = computeAttendanceSummary({
+    from: filter.from,
+    to: filter.to,
+    today,
+    eligibleMembers,
+    rows,
+    approvedLeaveKeys: reqCtx.approvedLeaveKeys,
+    approvedHalfDayLeaveKeys: reqCtx.approvedHalfDayLeaveKeys,
+    approvedHalfDayWfhKeys: reqCtx.approvedHalfDayWfhKeys,
+    approvedFullDayWfhKeys: reqCtx.approvedFullDayWfhKeys,
+    eligibleMemberDateKeys: projectMemberDateKeys,
+    calendarSettings: calendarCtx.settings,
+    calendarOverrides: calendarCtx.overrides,
+    ineligibleCheckInsExcluded,
+  });
+
+  return {
+    rows,
+    summary,
+    eligibleMembers,
+    availableProjects,
+    selectedProject,
+    projectMemberDateKeys: projectMemberDateKeys ? Array.from(projectMemberDateKeys) : null,
+    approvedLeaveKeys: Array.from(reqCtx.approvedLeaveKeys),
+    approvedHalfDayLeaveKeys: Array.from(reqCtx.approvedHalfDayLeaveKeys),
+    approvedHalfDayWfhKeys: Array.from(reqCtx.approvedHalfDayWfhKeys),
+    approvedFullDayWfhKeys: Array.from(reqCtx.approvedFullDayWfhKeys),
+    calendarSettings: calendarCtx.settings,
+    calendarOverrides: calendarCtx.overrides,
+  };
+}
+
+/** Roll-up used by the lead / admin / founder summary cards and standalone row summaries. */
+export function summariseRows(rows: OversightRow[]): WorkforceSummary {
+  const dates = rows.map((r) => r.workDate).sort();
+  const today = todayIso(new Date());
+  const from = dates[0] ?? today;
+  const to = dates[dates.length - 1] ?? today;
+  const membersMap = new Map<string, ActiveWorkforceMember>();
+
+  for (const r of rows) {
+    if (membersMap.has(r.userId)) continue;
+    membersMap.set(r.userId, {
+      userId: r.userId,
+      fullName: r.fullName,
+      employeeCode: r.employeeCode,
+      workEmail: r.workEmail,
+      departmentId: r.departmentId,
+      departmentName: r.departmentName,
+      role: r.role,
+      workType: r.workType,
+      category: r.category,
+      designation: r.designation,
+      employmentStatus: "active",
+      accountStatus: "active",
+      joiningDate: null,
+    });
+  }
+
+  return computeAttendanceSummary({
+    from,
+    to,
+    today,
+    eligibleMembers: Array.from(membersMap.values()),
+    rows,
+  });
 }

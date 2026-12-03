@@ -114,6 +114,33 @@ function renderArrivalBadge(row: OversightRow) {
   }
 }
 
+function renderStatusFlags(row: OversightRow) {
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      {renderArrivalBadge(row)}
+      {row.isManualOverride ? (
+        <span className="inline-flex items-center rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+          {row.entrySourceLabel}
+        </span>
+      ) : null}
+      {row.halfDayLeaveSession ? (
+        <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300">
+          Half-Day Leave ({row.halfDayLeaveSession === "first_half" ? "1st Half" : "2nd Half"})
+        </span>
+      ) : null}
+      {row.halfDayWfhSession ? (
+        <span className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300">
+          Half-Day WFH ({row.halfDayWfhSession === "first_half" ? "1st Half" : "2nd Half"})
+        </span>
+      ) : row.wfhStatusLabel === "Approved WFH" ? (
+        <span className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300">
+          Approved WFH
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 function renderBreakStatusBadge(row: OversightRow) {
   if (row.hasActiveBreak) {
     if (row.hasOverdueBreak) {
@@ -168,19 +195,27 @@ export function AttendanceMonitoringTable({
   onSelectEmployee,
   selectedDayId,
   onReviewEod,
+  canManualOverride = false,
+  onManualOverride,
 }: {
   rows: OversightRow[];
   onSelectEmployee: (row: OversightRow) => void;
   selectedDayId?: string | null | undefined;
   onReviewEod?: ((row: OversightRow) => void) | undefined;
+  canManualOverride?: boolean;
+  onManualOverride?: ((row: OversightRow) => void) | undefined;
 }) {
   const sortedRows = useMemo(() => {
     return [...rows].sort((a, b) => {
-      // Sort priority: active break first, then late, then on time, then missing check-in
+      // Sort priority: active break first, then late check-in, then on-time check-in, then approved leave, then not checked in
       if (a.hasActiveBreak && !b.hasActiveBreak) return -1;
       if (!a.hasActiveBreak && b.hasActiveBreak) return 1;
+      if (Boolean(a.checkInAt) && !b.checkInAt) return -1;
+      if (!a.checkInAt && Boolean(b.checkInAt)) return 1;
       if (a.arrivalStatus === "late" && b.arrivalStatus !== "late") return -1;
       if (a.arrivalStatus !== "late" && b.arrivalStatus === "late") return 1;
+      if (a.arrivalStatus === "on_leave" && b.arrivalStatus !== "on_leave") return -1;
+      if (a.arrivalStatus !== "on_leave" && b.arrivalStatus === "on_leave") return 1;
       return a.fullName.localeCompare(b.fullName);
     });
   }, [rows]);
@@ -226,7 +261,7 @@ export function AttendanceMonitoringTable({
                     </p>
                   </div>
                 </div>
-                {renderArrivalBadge(row)}
+                {renderStatusFlags(row)}
               </div>
 
               <div className="grid grid-cols-2 gap-2 mt-3 pt-3 border-t text-xs">
@@ -333,12 +368,30 @@ export function AttendanceMonitoringTable({
                         <p className="text-xs font-medium text-foreground">
                           {row.departmentName || "Operations"}
                         </p>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Badge variant="outline" className="text-[10px] px-1.5 py-0 capitalize">
                             {row.role.replace(/_/g, " ")}
                           </Badge>
                           {row.workType === "annotation" ? (
                             <span className="text-[10px] text-muted-foreground">Annotation</span>
+                          ) : null}
+                          {row.selectedProjectCode ? (
+                            <Badge variant="secondary" className="text-[10px] px-1.5 py-0 font-mono">
+                              {row.selectedProjectCode}
+                            </Badge>
+                          ) : row.projectCodes?.length > 0 ? (
+                            <>
+                              {row.projectCodes.slice(0, 2).map((code) => (
+                                <Badge key={code} variant="secondary" className="text-[10px] px-1.5 py-0 font-mono">
+                                  {code}
+                                </Badge>
+                              ))}
+                              {row.projectCodes.length > 2 ? (
+                                <span className="text-[10px] text-muted-foreground">
+                                  +{row.projectCodes.length - 2}
+                                </span>
+                              ) : null}
+                            </>
                           ) : null}
                         </div>
                       </div>
@@ -352,8 +405,8 @@ export function AttendanceMonitoringTable({
                     </td>
 
                     {/* Arrival Status */}
-                    <td className="py-3 px-3 whitespace-nowrap">
-                      {renderArrivalBadge(row)}
+                    <td className="py-3 px-3">
+                      {renderStatusFlags(row)}
                     </td>
 
                     {/* Check-Out */}
@@ -435,11 +488,17 @@ export function AttendanceMonitoringTable({
                               <MoreHorizontal className="size-4" />
                             </Button>
                           </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end" className="w-48">
+                          <DropdownMenuContent align="end" className="w-56">
                             <DropdownMenuItem onClick={() => onSelectEmployee(row)}>
                               <Eye className="size-4 mr-2" />
                               View Timeline & Breaks
                             </DropdownMenuItem>
+                            {canManualOverride && onManualOverride ? (
+                              <DropdownMenuItem onClick={() => onManualOverride(row)}>
+                                <Clock className="size-4 mr-2" />
+                                Correct Attendance / Manual Check-In
+                              </DropdownMenuItem>
+                            ) : null}
                             {row.eodReport && onReviewEod ? (
                               <DropdownMenuItem onClick={() => onReviewEod(row)}>
                                 <FileText className="size-4 mr-2" />

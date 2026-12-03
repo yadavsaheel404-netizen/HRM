@@ -444,7 +444,7 @@ function TeamAttendanceMonitoringPage() {
               }}
             >
               <Plus className="size-3.5" />
-              Manual Attendance
+              Mark Attendance
             </Button>
           ) : null}
 

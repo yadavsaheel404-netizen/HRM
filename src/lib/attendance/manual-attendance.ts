@@ -37,6 +37,8 @@ export type ManualAttendanceActionType =
   | "manual_check_out"
   | "correct_check_out";
 
+export type ManualAttendanceActionInput = ManualAttendanceActionType | "auto";
+
 export const MANUAL_ACTION_LABELS: Record<ManualAttendanceActionType, string> = {
   manual_check_in: "Manual Check-In (New Record)",
   correct_check_in: "Correct Existing Check-In Time",
@@ -110,16 +112,32 @@ export function buildIstTimestampFromDateAndTime(workDate: string, timeHm: strin
 export type ManualAttendanceValidationResult =
   | {
       ok: true;
+      resolvedActionType: ManualAttendanceActionType;
       verifiedTimestampIso: string;
       entrySource: "manual_super_admin_override" | "manual_hr_override" | "manual_admin_override";
       arrivalStatus: ArrivalStatus;
       minutesLate: number;
       displayArrivalLabel: string;
+      auditReason: string;
+      auditEvidence: string;
     }
   | {
       ok: false;
+      requiresOverwriteConfirm?: boolean;
       message: string;
     };
+
+/** Collapses duplicate employee entries in a bulk batch cleanly while preserving order. */
+export function deduplicateBulkEntries<T extends { targetUserId: string }>(
+  entries: readonly T[],
+): T[] {
+  const byUser = new Map<string, T>();
+  for (const item of entries) {
+    if (!item.targetUserId) continue;
+    byUser.set(item.targetUserId, item);
+  }
+  return [...byUser.values()];
+}
 
 export function validateManualAttendanceInput(args: {
   actorUserId: string;
@@ -130,14 +148,15 @@ export function validateManualAttendanceInput(args: {
   targetEmploymentStatus: string;
   workDate: string;
   todayIst: string;
-  actionType: ManualAttendanceActionType;
+  actionType?: ManualAttendanceActionInput;
   actualTimeHm: string;
-  workMode: string;
-  officeLocationId: string | null;
-  hasActiveOffices: boolean;
-  reason: string;
-  evidenceRemarks: string;
-  confirmedVerified: boolean;
+  workMode?: string;
+  officeLocationId?: string | null;
+  hasActiveOffices?: boolean;
+  reason?: string | null;
+  evidenceRemarks?: string | null;
+  confirmedVerified?: boolean;
+  confirmOverwrite?: boolean;
   existingCheckInAt: string | null;
   existingCheckOutAt: string | null;
   hasFullDayApprovedLeave: boolean;
@@ -154,14 +173,12 @@ export function validateManualAttendanceInput(args: {
     targetEmploymentStatus,
     workDate,
     todayIst,
-    actionType,
+    actionType = "auto",
     actualTimeHm,
-    workMode,
-    officeLocationId,
-    hasActiveOffices,
-    reason,
-    evidenceRemarks,
-    confirmedVerified,
+    workMode = "wfo",
+    reason = "",
+    evidenceRemarks = "",
+    confirmOverwrite = false,
     existingCheckInAt,
     existingCheckOutAt,
     hasFullDayApprovedLeave,
@@ -173,7 +190,7 @@ export function validateManualAttendanceInput(args: {
   if (!canManageManualAttendance(actorRoles, actorPermissions)) {
     return {
       ok: false,
-      message: "Forbidden: only authorized HR, Admin, or Super Admin users may record manual attendance.",
+      message: "Forbidden: only authorized HR, Admin, or Super Admin users may mark attendance.",
     };
   }
 
@@ -188,7 +205,7 @@ export function validateManualAttendanceInput(args: {
     return {
       ok: false,
       message:
-        "Self-correction safeguard: HR, Admin, and Super Admin users cannot silently override their own attendance. Submit an Attendance Correction request on /requests for independent approval.",
+        "Self-correction safeguard: HR, Admin, and Super Admin users cannot silently mark or change their own attendance. Submit a request on /requests.",
     };
   }
 
@@ -204,35 +221,22 @@ export function validateManualAttendanceInput(args: {
   }
 
   if (workDate > todayIst) {
-    return { ok: false, message: "Manual attendance cannot be recorded for a future date." };
-  }
-
-  if (!confirmedVerified) {
-    return {
-      ok: false,
-      message: "Confirm that the employee's arrival/departure time has been independently verified before saving.",
-    };
-  }
-
-  if ((reason ?? "").trim().length < 8) {
-    return {
-      ok: false,
-      message: "Provide a clear correction reason (at least 8 characters).",
-    };
-  }
-
-  if ((evidenceRemarks ?? "").trim().length < 8) {
-    return {
-      ok: false,
-      message: "Provide verification evidence or remarks (at least 8 characters, e.g. security log / Slack timestamp / lead confirmation).",
-    };
+    return { ok: false, message: "Attendance cannot be marked for a future date." };
   }
 
   if (cycleIsFinalized && !(actorRoles.includes("super_admin") && finalizedOverrideApproved)) {
     return {
       ok: false,
       message:
-        "This work date belongs to a finalized 27th–26th attendance cycle. Ordinary overrides are blocked; a Super Admin with explicit finalized-cycle confirmation is required.",
+        "This attendance date belongs to a finalized 27th–26th payroll cycle and is locked.",
+    };
+  }
+
+  const trimmedReason = (reason ?? "").trim();
+  if (cycleIsFinalized && trimmedReason.length < 6) {
+    return {
+      ok: false,
+      message: "Provide a short note (at least 6 characters) for finalized payroll period adjustments.",
     };
   }
 
@@ -240,7 +244,7 @@ export function validateManualAttendanceInput(args: {
     return {
       ok: false,
       message:
-        "The employee has an approved Full-Day Leave on this date. Cancel or adjust the leave before recording attendance.",
+        "This employee has an approved Full-Day Leave on this date. Withdraw the leave before marking attendance.",
     };
   }
 
@@ -249,13 +253,18 @@ export function validateManualAttendanceInput(args: {
     return { ok: false, message: "Pick a valid work mode." };
   }
 
-  if (
-    (actionType === "manual_check_in" || actionType === "correct_check_in") &&
-    workMode === "wfo" &&
-    hasActiveOffices &&
-    !officeLocationId
-  ) {
-    return { ok: false, message: "Select the verified office location for Work From Office." };
+  let resolvedActionType: ManualAttendanceActionType;
+  if (actionType === "auto") {
+    if (existingCheckInAt && !confirmOverwrite) {
+      return {
+        ok: false,
+        requiresOverwriteConfirm: true,
+        message: "An arrival time is already recorded for this date. Confirm updating it.",
+      };
+    }
+    resolvedActionType = existingCheckInAt ? "correct_check_in" : "manual_check_in";
+  } else {
+    resolvedActionType = actionType;
   }
 
   let verifiedTimestampIso: string;
@@ -265,63 +274,64 @@ export function validateManualAttendanceInput(args: {
     return { ok: false, message: err instanceof Error ? err.message : "Invalid time." };
   }
 
-  if (actionType === "manual_check_in") {
+  if (resolvedActionType === "manual_check_in") {
     if (existingCheckInAt) {
       return {
         ok: false,
-        message:
-          "This employee already has a check-in recorded on this date. Switch to 'Correct Existing Check-In Time' instead of creating a duplicate.",
+        requiresOverwriteConfirm: true,
+        message: "This employee already has a check-in recorded on this date.",
       };
     }
-  } else if (actionType === "correct_check_in") {
+  } else if (resolvedActionType === "correct_check_in") {
     if (!existingCheckInAt) {
       return {
         ok: false,
-        message: "No existing check-in was found on this date. Use 'Manual Check-In' instead.",
+        message: "No existing check-in was found on this date.",
       };
     }
     if (existingCheckOutAt && new Date(verifiedTimestampIso) >= new Date(existingCheckOutAt)) {
       return {
         ok: false,
-        message: "Verified arrival time must be earlier than the recorded check-out time.",
+        message: "Arrival time must be earlier than the recorded check-out time.",
       };
     }
-  } else if (actionType === "manual_check_out") {
+  } else if (resolvedActionType === "manual_check_out") {
     if (!existingCheckInAt) {
       return {
         ok: false,
-        message: "Record or verify the employee's check-in before adding a manual check-out.",
+        message: "Record the employee's arrival time before adding a check-out time.",
       };
     }
     if (existingCheckOutAt) {
       return {
         ok: false,
-        message: "Check-out is already recorded. Use 'Correct Existing Check-Out Time' instead.",
+        requiresOverwriteConfirm: true,
+        message: "A check-out time is already recorded on this date.",
       };
     }
     if (new Date(verifiedTimestampIso) <= new Date(existingCheckInAt)) {
       return {
         ok: false,
-        message: "Verified check-out time must be strictly after the recorded check-in time.",
+        message: "Check-out time must be strictly after the recorded arrival time.",
       };
     }
-  } else if (actionType === "correct_check_out") {
+  } else if (resolvedActionType === "correct_check_out") {
     if (!existingCheckInAt || !existingCheckOutAt) {
       return {
         ok: false,
-        message: "An existing check-in and check-out are required to correct check-out time.",
+        message: "Both check-in and check-out are required to update check-out time.",
       };
     }
     if (new Date(verifiedTimestampIso) <= new Date(existingCheckInAt)) {
       return {
         ok: false,
-        message: "Verified check-out time must be strictly after the recorded check-in time.",
+        message: "Check-out time must be strictly after the recorded arrival time.",
       };
     }
   }
 
   const checkInForPunctuality =
-    actionType === "manual_check_in" || actionType === "correct_check_in"
+    resolvedActionType === "manual_check_in" || resolvedActionType === "correct_check_in"
       ? verifiedTimestampIso
       : existingCheckInAt;
 
@@ -333,12 +343,22 @@ export function validateManualAttendanceInput(args: {
     effectiveShiftStartHm,
   );
 
+  const defaultReason =
+    resolvedActionType === "manual_check_in"
+      ? "Attendance marked by administrator"
+      : resolvedActionType === "correct_check_in"
+        ? "Arrival time updated by administrator"
+        : "Departure time updated by administrator";
+
   return {
     ok: true,
+    resolvedActionType,
     verifiedTimestampIso,
     entrySource: resolveManualEntrySource(actorRoles),
     arrivalStatus: punctuality.arrivalStatus,
     minutesLate: punctuality.minutesLate,
     displayArrivalLabel: punctuality.displayLabel,
+    auditReason: trimmedReason || defaultReason,
+    auditEvidence: (evidenceRemarks ?? "").trim() || "Recorded via Mark Attendance",
   };
 }

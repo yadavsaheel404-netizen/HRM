@@ -97,6 +97,7 @@ export const REQUEST_STATUS_LABELS: Record<RequestStatusValue, string> = {
   approved: "Approved",
   rejected: "Rejected",
   cancelled: "Cancelled",
+  withdrawn: "Withdrawn",
 };
 
 export const REVIEW_ACTION_LABELS: Record<ReviewActionValue, string> = {

@@ -38,10 +38,21 @@ import { validateRequestSubmissionConflict } from "./requests/request-conflicts"
 import {
   BASE_REQUEST_SELECT,
   EXTENDED_REQUEST_SELECT,
+  WITHDRAWAL_REQUEST_SELECT,
   hydrateRequestRecord,
   queryRequestsSafe,
   type SafeRequestRecord,
 } from "./requests/requests-schema.server";
+import {
+  canActorDirectlyWithdraw,
+  canActorRequestWithdrawal,
+  canActorReviewWithdrawal,
+  evaluateDirectAdminWithdrawal,
+  evaluateRequestWithdrawalSubmission,
+  evaluateWithdrawalReviewDecision,
+  planAttendanceReconciliationOnWithdrawal,
+} from "./requests/request-withdrawal";
+import { enumerateIsoDates, getAttendanceCycleForDate } from "./calendar/company-calendar";
 
 async function loadPrimaryRoleLabels(
   userIds: readonly (string | null | undefined)[],
@@ -502,15 +513,229 @@ async function loadRequestBundle(
 }
 
 
+function formatShortIstTime(iso: string | null): string {
+  if (!iso) return "";
+  try {
+    return `${new Date(iso).toLocaleTimeString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    })} IST`;
+  } catch {
+    return "";
+  }
+}
+
+function summarizeCoveredAttendance(
+  coveredDays: ReadonlyArray<{
+    work_date: string;
+    work_mode: string | null;
+    check_in_at: string | null;
+    check_out_at: string | null;
+    exception_type: string;
+  }>,
+): string | null {
+  if (coveredDays.length === 0) return null;
+  const parts = coveredDays.map((d) => {
+    if (d.check_in_at) {
+      const modeLabel = d.work_mode ? d.work_mode.toUpperCase() : "Recorded";
+      const inStr = formatShortIstTime(d.check_in_at);
+      const outStr = d.check_out_at ? ` – Out ${formatShortIstTime(d.check_out_at)}` : "";
+      return `${d.work_date}: Checked in (${modeLabel} · ${inStr}${outStr})`;
+    }
+    if (d.exception_type === "leave") {
+      return `${d.work_date}: Approved leave marker (no check-in)`;
+    }
+    return `${d.work_date}: No check-in recorded`;
+  });
+  return parts.join(" · ");
+}
+
+async function enrichRequestsWithWithdrawalState(args: {
+  supabase: SupabaseClient<Database>;
+  requests: readonly SafeRequestRecord[];
+  actorUserId: string;
+  actorRoles: readonly string[];
+  actorPermissions: readonly string[];
+  protectedIds: ReadonlySet<string>;
+}) {
+  const { supabase, requests, actorUserId, actorRoles, actorPermissions, protectedIds } = args;
+  const viewerIsSuperAdmin = actorRoles.includes("super_admin");
+
+  const actorNameIds = [
+    ...new Set(
+      requests
+        .flatMap((r) => [r.withdrawn_by, r.withdrawal_reviewed_by])
+        .filter((id): id is string => Boolean(id)),
+    ),
+  ];
+  const approvedRequests = requests.filter(
+    (r) => r.status === "approved" && (r.request_type === "leave" || r.request_type === "wfh"),
+  );
+  const approvedCycleKeys = [
+    ...new Set(
+      approvedRequests.flatMap((r) =>
+        enumerateIsoDates(r.start_date, r.end_date).map((d) => getAttendanceCycleForDate(d).key),
+      ),
+    ),
+  ];
+  const approvedUserIds = [...new Set(approvedRequests.map((r) => r.user_id))];
+  const approvedDates = [
+    ...new Set(approvedRequests.flatMap((r) => enumerateIsoDates(r.start_date, r.end_date))),
+  ];
+
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const admin = supabaseAdmin as unknown as SupabaseClient<any>;
+
+  const [actorNames, cycleRes, attRes] = await Promise.all([
+    actorNameIds.length > 0 ? loadProfileNames(supabase, actorNameIds) : Promise.resolve(null),
+    approvedCycleKeys.length > 0
+      ? admin
+          .from("attendance_cycle_periods")
+          .select("cycle_key, status")
+          .in("cycle_key", approvedCycleKeys)
+      : Promise.resolve({ data: [], error: null }),
+    approvedUserIds.length > 0 && approvedDates.length > 0
+      ? admin
+          .from("attendance_days")
+          .select("user_id, work_date, work_mode, check_in_at, check_out_at, exception_type")
+          .in("user_id", approvedUserIds)
+          .in("work_date", approvedDates)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  const finalizedCycleKeys = new Set<string>();
+  if (!cycleRes.error && cycleRes.data) {
+    for (const p of cycleRes.data as Array<{ cycle_key: string; status: string }>) {
+      if (p.status === "finalized") finalizedCycleKeys.add(p.cycle_key);
+    }
+  }
+  const attRows = (!attRes.error && attRes.data ? attRes.data : []) as Array<{
+    user_id: string;
+    work_date: string;
+    work_mode: string | null;
+    check_in_at: string | null;
+    check_out_at: string | null;
+    exception_type: string;
+  }>;
+
+  const resolveActorName = (uid: string | null) =>
+    uid
+      ? protectedIds.has(uid) && !viewerIsSuperAdmin
+        ? "System Administrator"
+        : actorNames
+          ? nameOf(actorNames, uid)
+          : null
+      : null;
+
+  return new Map(
+    requests.map((r) => {
+      const targetProtected = protectedIds.has(r.user_id);
+      const reqElig = canActorRequestWithdrawal({
+        actorUserId,
+        actorRoles,
+        actorPermissions,
+        requestUserId: r.user_id,
+        requestStatus: r.status,
+        requestType: r.request_type,
+        withdrawalStatus: r.withdrawal_status,
+        startDate: r.start_date,
+        endDate: r.end_date,
+        finalizedCycleKeys,
+      });
+      const reviewElig = canActorReviewWithdrawal({
+        actorUserId,
+        actorRoles,
+        actorPermissions,
+        requestUserId: r.user_id,
+        requestStatus: r.status,
+        requestType: r.request_type,
+        withdrawalStatus: r.withdrawal_status,
+        startDate: r.start_date,
+        endDate: r.end_date,
+        targetIsProtectedSuperAdmin: targetProtected,
+        finalizedCycleKeys,
+      });
+      const directElig = canActorDirectlyWithdraw({
+        actorUserId,
+        actorRoles,
+        actorPermissions,
+        requestUserId: r.user_id,
+        requestStatus: r.status,
+        requestType: r.request_type,
+        startDate: r.start_date,
+        endDate: r.end_date,
+        targetIsProtectedSuperAdmin: targetProtected,
+        finalizedCycleKeys,
+      });
+
+      const covered = attRows.filter(
+        (d) => d.user_id === r.user_id && d.work_date >= r.start_date && d.work_date <= r.end_date,
+      );
+
+      return [
+        r.id,
+        {
+          withdrawnByName: resolveActorName(r.withdrawn_by),
+          withdrawalReviewedByName: resolveActorName(r.withdrawal_reviewed_by),
+          canRequestWithdrawal: reqElig.allowed,
+          requestWithdrawalDenyReason: reqElig.reason,
+          canReviewWithdrawal: reviewElig.allowed,
+          reviewWithdrawalDenyReason: reviewElig.reason,
+          canDirectWithdraw: directElig.allowed,
+          directWithdrawDenyReason: directElig.reason,
+          requiresFinalizedOverride:
+            reviewElig.requiresFinalizedOverride || directElig.requiresFinalizedOverride,
+          attendanceImpactSummary: summarizeCoveredAttendance(covered),
+        },
+      ] as const;
+    }),
+  );
+}
+
 export const listMyRequests = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
-    const { rows: requests } = await queryRequestsSafe(supabase, (table, cols) =>
-      table.select(cols).eq("user_id", userId).order("submitted_at", { ascending: false }),
-    );
-    const approvals = await loadRequestBundle(supabase, requests.map((r) => r.id));
-    return requests.map((r) => ({ ...r, approvals: approvals[r.id] ?? [] }));
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const [actor, protectedIds, reqRes] = await Promise.all([
+      loadActor(supabase, userId),
+      loadProtectedAccountIds(supabase),
+      queryRequestsSafe(supabase, (table, cols) =>
+        table.select(cols).eq("user_id", userId).order("submitted_at", { ascending: false }),
+      ),
+    ]);
+    const requests = reqRes.rows;
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const [approvals, withdrawalMeta] = await Promise.all([
+      loadRequestBundle(supabase, requests.map((r) => r.id), viewerIsSuperAdmin),
+      enrichRequestsWithWithdrawalState({
+        supabase,
+        requests,
+        actorUserId: userId,
+        actorRoles: actor.roles,
+        actorPermissions: actor.permissions,
+        protectedIds,
+      }),
+    ]);
+    return requests.map((r) => ({
+      ...r,
+      approvals: approvals[r.id] ?? [],
+      ...(withdrawalMeta.get(r.id) ?? {
+        withdrawnByName: null,
+        withdrawalReviewedByName: null,
+        canRequestWithdrawal: false,
+        requestWithdrawalDenyReason: null,
+        canReviewWithdrawal: false,
+        reviewWithdrawalDenyReason: null,
+        canDirectWithdraw: false,
+        directWithdrawDenyReason: null,
+        requiresFinalizedOverride: false,
+        attendanceImpactSummary: null,
+      }),
+    }));
   });
 
 /** Everything the caller can act on or oversee, with explicit stage authorization. */
@@ -560,9 +785,17 @@ export const listRequestQueue = createServerFn({ method: "GET" })
         )
       : visibleRaw;
 
-    const [approvals, names] = await Promise.all([
+    const [approvals, names, withdrawalMeta] = await Promise.all([
       loadRequestBundle(supabase, requests.map((r) => r.id), myRoles.includes("super_admin")),
       loadProfileNames(supabase, requests.map((r) => r.user_id)),
+      enrichRequestsWithWithdrawalState({
+        supabase,
+        requests,
+        actorUserId: userId,
+        actorRoles: actor.roles,
+        actorPermissions: actor.permissions,
+        protectedIds,
+      }),
     ]);
 
     return {
@@ -620,6 +853,18 @@ export const listRequestQueue = createServerFn({ method: "GET" })
           hrAuth,
           isDualStageOwner,
           isLegacyOutOfOrder,
+          ...(withdrawalMeta.get(r.id) ?? {
+            withdrawnByName: null,
+            withdrawalReviewedByName: null,
+            canRequestWithdrawal: false,
+            requestWithdrawalDenyReason: null,
+            canReviewWithdrawal: false,
+            reviewWithdrawalDenyReason: null,
+            canDirectWithdraw: false,
+            directWithdrawDenyReason: null,
+            requiresFinalizedOverride: false,
+            attendanceImpactSummary: null,
+          }),
         };
       }),
     };
@@ -1012,4 +1257,515 @@ export const cancelRequest = createServerFn({ method: "POST" })
       entityId: row.id,
     });
     return { request: row };
+  });
+
+async function loadWithdrawalContext(requestId: string) {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const admin = supabaseAdmin as unknown as SupabaseClient<any>;
+
+  const reqRes = await queryRequestsSafe(admin, (table, cols) =>
+    table.select(cols).eq("id", requestId).maybeSingle(),
+  );
+  const reqRow = reqRes.rows[0] ?? null;
+  if (!reqRow) {
+    throw new Error("Request not found.");
+  }
+
+  const dates = enumerateIsoDates(reqRow.start_date, reqRow.end_date);
+  const cycleKeys = [...new Set(dates.map((d) => getAttendanceCycleForDate(d).key))];
+  const [attRes, cycleRes] = await Promise.all([
+    dates.length > 0
+      ? admin
+          .from("attendance_days")
+          .select("id, work_date, exception_type, check_in_at, check_out_at, work_mode")
+          .eq("user_id", reqRow.user_id)
+          .in("work_date", dates)
+      : Promise.resolve({ data: [], error: null }),
+    cycleKeys.length > 0
+      ? admin
+          .from("attendance_cycle_periods")
+          .select("cycle_key, status")
+          .in("cycle_key", cycleKeys)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  if (attRes.error) throw attRes.error;
+  const coveredDays = (attRes.data ?? []) as Array<{
+    id: string;
+    work_date: string;
+    exception_type: string;
+    check_in_at: string | null;
+    check_out_at: string | null;
+    work_mode: string | null;
+  }>;
+
+  const finalizedCycleKeys = new Set<string>();
+  if (!cycleRes.error && cycleRes.data) {
+    for (const p of cycleRes.data as Array<{ cycle_key: string; status: string }>) {
+      if (p.status === "finalized") finalizedCycleKeys.add(p.cycle_key);
+    }
+  }
+
+  return { admin, supabaseAdmin, reqRow, coveredDays, finalizedCycleKeys };
+}
+
+async function applyWithdrawalAttendanceReconciliation(args: {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  admin: SupabaseClient<any>;
+  supabaseAdmin: SupabaseClient<Database>;
+  reqRow: SafeRequestRecord;
+  coveredDays: Array<{
+    id: string;
+    work_date: string;
+    exception_type: string;
+    check_in_at: string | null;
+    check_out_at: string | null;
+    work_mode: string | null;
+  }>;
+  withdrawalReason: string;
+}) {
+  const { admin, supabaseAdmin, reqRow, coveredDays, withdrawalReason } = args;
+  const reconciliation = planAttendanceReconciliationOnWithdrawal({
+    requestType: reqRow.request_type,
+    durationType: reqRow.duration_type,
+    startDate: reqRow.start_date,
+    endDate: reqRow.end_date,
+    withdrawalReason,
+    existingDays: coveredDays,
+  });
+
+  for (const step of reconciliation) {
+    if (step.action === "clear_leave_exception") {
+      await admin
+        .from("attendance_days")
+        .update({
+          exception_type: step.nextExceptionType ?? "none",
+          exception_note: step.nextExceptionNote ?? `Approved leave withdrawn: ${withdrawalReason}`,
+        })
+        .eq("id", step.dayId)
+        .eq("exception_type", "leave");
+    } else if (step.action === "recompute_required_minutes") {
+      const [shiftCtx, { rows: remainingApproved }] = await Promise.all([
+        resolveShiftWindowsForEmployeeDate(supabaseAdmin, reqRow.user_id, step.workDate),
+        queryRequestsSafe(admin, (table, cols) =>
+          table
+            .select(cols)
+            .eq("user_id", reqRow.user_id)
+            .eq("status", "approved")
+            .in("request_type", ["leave", "wfh"])
+            .lte("start_date", step.workDate)
+            .gte("end_date", step.workDate),
+        ),
+      ]);
+      const schedule = resolveEffectiveDailySchedule(shiftCtx.shift, [], remainingApproved);
+      await admin
+        .from("attendance_days")
+        .update({ required_minutes: schedule.effectiveRequiredMinutes })
+        .eq("id", step.dayId);
+    }
+  }
+
+  return reconciliation;
+}
+
+function throwIfMissingWithdrawalMigration(error: unknown): never {
+  const errObj = error as { code?: string };
+  if (isMissingSchemaResourceError(error) || errObj?.code === "22P02") {
+    throw new Error(
+      "Approved-request withdrawal requires database migration 20261204100000_approved_request_withdrawal.sql to be deployed.",
+    );
+  }
+  throw error;
+}
+
+/**
+ * Employee initiates withdrawal of their own approved Leave / WFH request.
+ * Never directly alters status or attendance history — routes to HR Withdrawal Review.
+ */
+export const requestApprovedWithdrawal = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { requestId: string; reason: string }) => {
+    if (!input?.requestId) throw new Error("A request is required.");
+    if (!(input?.reason ?? "").trim()) throw new Error("Provide a reason for requesting withdrawal.");
+    return input;
+  })
+  .handler(async ({ data, context }) => {
+    const { supabase, userId } = context;
+    const [{ loadProtectedAccountIds }, actor, ctx] = await Promise.all([
+      import("./work-type.server"),
+      loadActor(supabase, userId),
+      loadWithdrawalContext(data.requestId),
+    ]);
+    const protectedIds = await loadProtectedAccountIds(supabase);
+
+    const validation = evaluateRequestWithdrawalSubmission({
+      actorUserId: userId,
+      actorRoles: actor.roles,
+      actorPermissions: actor.permissions,
+      requestUserId: ctx.reqRow.user_id,
+      requestStatus: ctx.reqRow.status,
+      requestType: ctx.reqRow.request_type,
+      withdrawalStatus: ctx.reqRow.withdrawal_status,
+      startDate: ctx.reqRow.start_date,
+      endDate: ctx.reqRow.end_date,
+      reason: data.reason,
+      finalizedCycleKeys: ctx.finalizedCycleKeys,
+    });
+    if (!validation.ok) throw new Error(validation.message);
+
+    const nowIso = new Date().toISOString();
+    const updateRes = await ctx.admin
+      .from("requests")
+      .update({
+        withdrawal_status: "pending_hr_review",
+        withdrawal_requested_at: nowIso,
+        withdrawal_requested_by: userId,
+        withdrawal_reason: validation.trimmedReason,
+        withdrawal_reviewed_at: null,
+        withdrawal_reviewed_by: null,
+        withdrawal_review_note: null,
+      })
+      .eq("id", ctx.reqRow.id)
+      .eq("user_id", userId)
+      .eq("status", "approved")
+      .in("withdrawal_status", ["none", "rejected"])
+      .select(WITHDRAWAL_REQUEST_SELECT)
+      .maybeSingle();
+
+    if (updateRes.error) throwIfMissingWithdrawalMigration(updateRes.error);
+    if (!updateRes.data) {
+      throw new Error("A withdrawal request is already pending HR review or the request status changed.");
+    }
+
+    const updated = hydrateRequestRecord(updateRes.data as Record<string, unknown>);
+    await writeAudit(supabase, {
+      actorId: userId,
+      action: "request.withdrawal_requested",
+      entityType: "request",
+      entityId: updated.id,
+      detail: {
+        withdrawal_reason: validation.trimmedReason,
+        affected_dates: validation.affectedDates,
+      },
+    });
+
+    const durLabel = formatRequestDurationLabel(
+      updated.request_type,
+      updated.duration_type,
+      updated.half_day_session,
+    );
+    const dateRangeSummary =
+      updated.start_date === updated.end_date
+        ? updated.start_date
+        : `${updated.start_date} → ${updated.end_date}`;
+
+    const [{ data: reqApprovals }, { data: hrRows }, { data: requesterProfile }] = await Promise.all([
+      ctx.admin.from("request_approvals").select("tier, approver_id").eq("request_id", updated.id),
+      ctx.admin.from("user_roles").select("user_id").in("role", ["hr", "admin", "super_admin"]),
+      ctx.admin.from("profiles").select("full_name").eq("id", updated.user_id).maybeSingle(),
+    ]);
+    const recipients = new Set<string>();
+    for (const r of hrRows ?? []) {
+      if (r.user_id !== userId) recipients.add(r.user_id);
+    }
+    for (const a of reqApprovals ?? []) {
+      if (a.approver_id && a.approver_id !== userId) recipients.add(a.approver_id);
+    }
+    const empName = protectedIds.has(userId)
+      ? "System Administrator"
+      : (requesterProfile?.full_name ?? "An employee");
+
+    let notified = 0;
+    for (const recipient of recipients) {
+      const ok = await notify(supabase, {
+        userId: recipient,
+        actorId: userId,
+        type: "request.withdrawal_requested",
+        title: `${empName} requested withdrawal of an approved ${durLabel} request`,
+        body: `${dateRangeSummary}: ${validation.trimmedReason}`,
+        entityType: "request",
+        entityId: updated.id,
+        section: "approvals",
+        actionLabel: "Review Withdrawal",
+        actionUrl: `/requests?section=approvals&requestId=${updated.id}&queue=withdrawal_reviews`,
+        metadata: {
+          requestType: updated.request_type,
+          durationType: updated.duration_type,
+          halfDaySession: updated.half_day_session,
+          employeeId: updated.user_id,
+        },
+      });
+      if (ok) notified += 1;
+    }
+
+    return { request: updated, notified };
+  });
+
+/** HR / Admin / Super Admin reviews an employee's pending withdrawal request (no self-approval). */
+export const reviewWithdrawalRequest = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator(
+    (input: {
+      requestId: string;
+      decision: "approved" | "rejected";
+      note?: string | null;
+      finalizedOverrideApproved?: boolean;
+    }) => {
+      if (!input?.requestId) throw new Error("A request is required.");
+      if (input?.decision !== "approved" && input?.decision !== "rejected") {
+        throw new Error("A withdrawal review decision is required.");
+      }
+      return input;
+    },
+  )
+  .handler(async ({ data, context }) => {
+    const { supabase, userId } = context;
+    const [{ loadProtectedAccountIds }, actor, ctx] = await Promise.all([
+      import("./work-type.server"),
+      loadActor(supabase, userId),
+      loadWithdrawalContext(data.requestId),
+    ]);
+    const protectedIds = await loadProtectedAccountIds(supabase);
+
+    const validation = evaluateWithdrawalReviewDecision({
+      actorUserId: userId,
+      actorRoles: actor.roles,
+      actorPermissions: actor.permissions,
+      requestUserId: ctx.reqRow.user_id,
+      requestStatus: ctx.reqRow.status,
+      requestType: ctx.reqRow.request_type,
+      withdrawalStatus: ctx.reqRow.withdrawal_status,
+      startDate: ctx.reqRow.start_date,
+      endDate: ctx.reqRow.end_date,
+      decision: data.decision,
+      note: data.note ?? null,
+      finalizedOverrideApproved: Boolean(data.finalizedOverrideApproved),
+      targetIsProtectedSuperAdmin: protectedIds.has(ctx.reqRow.user_id),
+      finalizedCycleKeys: ctx.finalizedCycleKeys,
+    });
+    if (!validation.ok) throw new Error(validation.message);
+
+    const nowIso = new Date().toISOString();
+    const patch =
+      data.decision === "approved"
+        ? {
+            status: "withdrawn",
+            prior_status: "approved",
+            withdrawal_status: "approved",
+            withdrawn_at: nowIso,
+            withdrawn_by: userId,
+            withdrawal_reviewed_at: nowIso,
+            withdrawal_reviewed_by: userId,
+            withdrawal_review_note: validation.trimmedReason || null,
+          }
+        : {
+            withdrawal_status: "rejected",
+            withdrawal_reviewed_at: nowIso,
+            withdrawal_reviewed_by: userId,
+            withdrawal_review_note: validation.trimmedReason,
+          };
+
+    const updateRes = await ctx.admin
+      .from("requests")
+      .update(patch)
+      .eq("id", ctx.reqRow.id)
+      .eq("status", "approved")
+      .eq("withdrawal_status", "pending_hr_review")
+      .select(WITHDRAWAL_REQUEST_SELECT)
+      .maybeSingle();
+
+    if (updateRes.error) throwIfMissingWithdrawalMigration(updateRes.error);
+    if (!updateRes.data) {
+      throw new Error("This withdrawal request has already been reviewed or the request status changed.");
+    }
+
+    const updated = hydrateRequestRecord(updateRes.data as Record<string, unknown>);
+    const reconciliation =
+      data.decision === "approved"
+        ? await applyWithdrawalAttendanceReconciliation({
+            admin: ctx.admin,
+            supabaseAdmin: ctx.supabaseAdmin,
+            reqRow: ctx.reqRow,
+            coveredDays: ctx.coveredDays,
+            withdrawalReason: ctx.reqRow.withdrawal_reason || validation.trimmedReason || "Approved by HR",
+          })
+        : [];
+
+    await writeAudit(supabase, {
+      actorId: userId,
+      action:
+        data.decision === "approved"
+          ? "request.withdrawal_approved"
+          : "request.withdrawal_rejected",
+      entityType: "request",
+      entityId: updated.id,
+      detail: {
+        previous_status: "approved",
+        decision: data.decision,
+        withdrawal_reason: updated.withdrawal_reason,
+        review_note: validation.trimmedReason || null,
+        affected_dates: validation.affectedDates,
+        attendance_reconciliation: reconciliation,
+        cycle_was_finalized: validation.requiresFinalizedOverride,
+      },
+    });
+
+    const actorLabel = actor.roles.includes("super_admin")
+      ? "System Administrator"
+      : actor.roles.includes("hr")
+        ? "HR"
+        : "Admin";
+    const durLabel = formatRequestDurationLabel(
+      updated.request_type,
+      updated.duration_type,
+      updated.half_day_session,
+    );
+    const dateRangeSummary =
+      updated.start_date === updated.end_date
+        ? updated.start_date
+        : `${updated.start_date} → ${updated.end_date}`;
+
+    const notified = await notify(supabase, {
+      userId: updated.user_id,
+      actorId: userId,
+      type: `request.withdrawal_${data.decision}`,
+      title:
+        data.decision === "approved"
+          ? `Your ${durLabel} withdrawal request (${dateRangeSummary}) was approved by ${actorLabel}`
+          : `Your ${durLabel} withdrawal request (${dateRangeSummary}) was rejected by ${actorLabel}`,
+      body: validation.trimmedReason || updated.withdrawal_reason || null,
+      entityType: "request",
+      entityId: updated.id,
+      section: "mine",
+      actionLabel: "View Request",
+      actionUrl: `/requests?section=mine&requestId=${updated.id}`,
+      metadata: {
+        requestType: updated.request_type,
+        durationType: updated.duration_type,
+        halfDaySession: updated.half_day_session,
+        withdrawalDecision: data.decision,
+      },
+    });
+
+    return { request: updated, reconciliation, notified };
+  });
+
+/** HR / Admin / Super Admin directly withdraws ANOTHER employee's approved Leave / WFH request. */
+export const withdrawApprovedRequest = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator(
+    (input: { requestId: string; reason: string; finalizedOverrideApproved?: boolean }) => {
+      if (!input?.requestId) throw new Error("A request is required.");
+      if (!(input?.reason ?? "").trim()) throw new Error("Provide a reason for withdrawing this request.");
+      return input;
+    },
+  )
+  .handler(async ({ data, context }) => {
+    const { supabase, userId } = context;
+    const [{ loadProtectedAccountIds }, actor, ctx] = await Promise.all([
+      import("./work-type.server"),
+      loadActor(supabase, userId),
+      loadWithdrawalContext(data.requestId),
+    ]);
+    const protectedIds = await loadProtectedAccountIds(supabase);
+
+    const validation = evaluateDirectAdminWithdrawal({
+      actorUserId: userId,
+      actorRoles: actor.roles,
+      actorPermissions: actor.permissions,
+      requestUserId: ctx.reqRow.user_id,
+      requestStatus: ctx.reqRow.status,
+      requestType: ctx.reqRow.request_type,
+      startDate: ctx.reqRow.start_date,
+      endDate: ctx.reqRow.end_date,
+      reason: data.reason,
+      finalizedOverrideApproved: Boolean(data.finalizedOverrideApproved),
+      targetIsProtectedSuperAdmin: protectedIds.has(ctx.reqRow.user_id),
+      finalizedCycleKeys: ctx.finalizedCycleKeys,
+    });
+    if (!validation.ok) throw new Error(validation.message);
+
+    const nowIso = new Date().toISOString();
+    const updateRes = await ctx.admin
+      .from("requests")
+      .update({
+        status: "withdrawn",
+        prior_status: "approved",
+        withdrawal_status: "approved",
+        withdrawal_reason: validation.trimmedReason,
+        withdrawn_at: nowIso,
+        withdrawn_by: userId,
+        withdrawal_reviewed_at: nowIso,
+        withdrawal_reviewed_by: userId,
+        withdrawal_review_note: validation.trimmedReason,
+      })
+      .eq("id", ctx.reqRow.id)
+      .eq("status", "approved")
+      .select(WITHDRAWAL_REQUEST_SELECT)
+      .maybeSingle();
+
+    if (updateRes.error) throwIfMissingWithdrawalMigration(updateRes.error);
+    if (!updateRes.data) {
+      throw new Error("This approved request could not be withdrawn because its status changed.");
+    }
+
+    const updated = hydrateRequestRecord(updateRes.data as Record<string, unknown>);
+    const reconciliation = await applyWithdrawalAttendanceReconciliation({
+      admin: ctx.admin,
+      supabaseAdmin: ctx.supabaseAdmin,
+      reqRow: ctx.reqRow,
+      coveredDays: ctx.coveredDays,
+      withdrawalReason: validation.trimmedReason,
+    });
+
+    await writeAudit(supabase, {
+      actorId: userId,
+      action: "request.approved_withdrawn",
+      entityType: "request",
+      entityId: updated.id,
+      detail: {
+        previous_status: "approved",
+        withdrawal_reason: validation.trimmedReason,
+        withdrawn_by: userId,
+        affected_dates: validation.affectedDates,
+        attendance_reconciliation: reconciliation,
+        cycle_was_finalized: validation.requiresFinalizedOverride,
+      },
+    });
+
+    const actorLabel = actor.roles.includes("super_admin")
+      ? "System Administrator"
+      : actor.roles.includes("hr")
+        ? "HR"
+        : "Admin";
+    const durLabel = formatRequestDurationLabel(
+      updated.request_type,
+      updated.duration_type,
+      updated.half_day_session,
+    );
+    const dateRangeSummary =
+      updated.start_date === updated.end_date
+        ? updated.start_date
+        : `${updated.start_date} → ${updated.end_date}`;
+
+    const notified = await notify(supabase, {
+      userId: updated.user_id,
+      actorId: userId,
+      type: "request.approved_withdrawn",
+      title: `Your approved ${durLabel} request (${dateRangeSummary}) was withdrawn by ${actorLabel}`,
+      body: validation.trimmedReason,
+      entityType: "request",
+      entityId: updated.id,
+      section: "mine",
+      actionLabel: "View Request",
+      actionUrl: `/requests?section=mine&requestId=${updated.id}`,
+      metadata: {
+        requestType: updated.request_type,
+        durationType: updated.duration_type,
+        halfDaySession: updated.half_day_session,
+      },
+    });
+
+    return { request: updated, reconciliation, notified };
   });

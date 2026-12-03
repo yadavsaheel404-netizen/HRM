@@ -51,7 +51,13 @@ export const MAX_TRUSTED_ACCURACY_METERS = 500;
 export const UNCERTAIN_ACCURACY_THRESHOLD_METERS = 150;
 
 /** Minimum precision required when pinning/updating an office coordinate from "Use my position". */
-export const MAX_OFFICE_PIN_ACCURACY_METERS = 100;
+export const MAX_OFFICE_PIN_ACCURACY_METERS = 50;
+
+/** Warn & require explicit confirmation when editing an office pin by more than this distance. */
+export const LARGE_OFFICE_SHIFT_WARNING_METERS = 250;
+
+/** Minimum length for meaningful office geofence change reasons. */
+export const MIN_OFFICE_CHANGE_REASON_LENGTH = 8;
 
 /** Target GPS accuracy at which multi-sample browser acquisition resolves immediately. */
 export const GOOD_ACCURACY_METERS = 50;
@@ -162,6 +168,26 @@ export function distanceMeters(a: Coords, b: { latitude: number; longitude: numb
   const h =
     Math.sin(dLat / 2) ** 2 + Math.sin(dLon / 2) ** 2 * Math.cos(lat1) * Math.cos(lat2);
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** Evaluates how far an existing office coordinate pin is shifting so large jumps require confirmation. */
+export function evaluateOfficePinShift(
+  previous: { latitude: number; longitude: number },
+  next: { latitude: number; longitude: number },
+  thresholdMeters: number = LARGE_OFFICE_SHIFT_WARNING_METERS,
+): { isLargeShift: boolean; shiftMeters: number; requiresConfirmation: boolean } {
+  const shiftMeters = Math.round(
+    distanceMeters(
+      { latitude: Number(previous.latitude), longitude: Number(previous.longitude) },
+      { latitude: Number(next.latitude), longitude: Number(next.longitude) },
+    ),
+  );
+  const isLargeShift = Number.isFinite(shiftMeters) && shiftMeters > thresholdMeters;
+  return {
+    isLargeShift,
+    shiftMeters,
+    requiresConfirmation: isLargeShift,
+  };
 }
 
 export function isValidOfficeCoordinateConfig(office: OfficeLocation): boolean {

@@ -2258,6 +2258,7 @@ export type Database = {
           decided_at: string | null
           end_date: string
           id: string
+          prior_status?: string | null
           reason: string
           request_type: Database["public"]["Enums"]["request_type"]
           requested_check_in: string | null
@@ -2268,6 +2269,15 @@ export type Database = {
           submitted_at: string
           updated_at: string
           user_id: string
+          withdrawal_reason?: string | null
+          withdrawal_requested_at?: string | null
+          withdrawal_requested_by?: string | null
+          withdrawal_review_note?: string | null
+          withdrawal_reviewed_at?: string | null
+          withdrawal_reviewed_by?: string | null
+          withdrawal_status?: string | null
+          withdrawn_at?: string | null
+          withdrawn_by?: string | null
         }
         Insert: {
           created_at?: string
@@ -2275,6 +2285,7 @@ export type Database = {
           decided_at?: string | null
           end_date: string
           id?: string
+          prior_status?: string | null
           reason: string
           request_type: Database["public"]["Enums"]["request_type"]
           requested_check_in?: string | null
@@ -2285,6 +2296,15 @@ export type Database = {
           submitted_at?: string
           updated_at?: string
           user_id: string
+          withdrawal_reason?: string | null
+          withdrawal_requested_at?: string | null
+          withdrawal_requested_by?: string | null
+          withdrawal_review_note?: string | null
+          withdrawal_reviewed_at?: string | null
+          withdrawal_reviewed_by?: string | null
+          withdrawal_status?: string | null
+          withdrawn_at?: string | null
+          withdrawn_by?: string | null
         }
         Update: {
           created_at?: string
@@ -2292,6 +2312,7 @@ export type Database = {
           decided_at?: string | null
           end_date?: string
           id?: string
+          prior_status?: string | null
           reason?: string
           request_type?: Database["public"]["Enums"]["request_type"]
           requested_check_in?: string | null
@@ -2302,6 +2323,15 @@ export type Database = {
           submitted_at?: string
           updated_at?: string
           user_id?: string
+          withdrawal_reason?: string | null
+          withdrawal_requested_at?: string | null
+          withdrawal_requested_by?: string | null
+          withdrawal_review_note?: string | null
+          withdrawal_reviewed_at?: string | null
+          withdrawal_reviewed_by?: string | null
+          withdrawal_status?: string | null
+          withdrawn_at?: string | null
+          withdrawn_by?: string | null
         }
         Relationships: [
           {
@@ -2814,7 +2844,7 @@ export type Database = {
         | "rotational"
         | "flexible"
       project_status: "draft" | "active" | "on_hold" | "completed" | "archived"
-      request_status: "pending" | "approved" | "rejected" | "cancelled"
+      request_status: "pending" | "approved" | "rejected" | "cancelled" | "withdrawn"
       request_type: "leave" | "wfh" | "attendance_correction"
       review_action:
         | "approved"
@@ -3052,7 +3082,7 @@ export const Constants = {
         "flexible",
       ],
       project_status: ["draft", "active", "on_hold", "completed", "archived"],
-      request_status: ["pending", "approved", "rejected", "cancelled"],
+      request_status: ["pending", "approved", "rejected", "cancelled", "withdrawn"],
       request_type: ["leave", "wfh", "attendance_correction"],
       review_action: [
         "approved",

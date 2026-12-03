@@ -8,7 +8,13 @@ import { HubSubNav, ORG_HUB_TABS } from "@/components/hub-subnav";
 import { actorQueryOptions, useActor } from "@/hooks/use-actor";
 import { errorToAccessScreen } from "@/components/access-denied";
 import { listOfficeLocations, saveOfficeLocation } from "@/lib/locations.functions";
-import { MAX_OFFICE_PIN_ACCURACY_METERS, readBrowserPosition } from "@/lib/geo";
+import {
+  classifyDeviceCategory,
+  evaluateOfficePinShift,
+  MAX_OFFICE_PIN_ACCURACY_METERS,
+  MIN_OFFICE_CHANGE_REASON_LENGTH,
+  readBrowserPosition,
+} from "@/lib/geo";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -75,29 +81,50 @@ function OfficeLocationsPage() {
   const [busy, setBusy] = useState(false);
   const [locating, setLocating] = useState(false);
   const [confirmDeactivate, setConfirmDeactivate] = useState(false);
+  const [confirmShift, setConfirmShift] = useState<{
+    shiftMeters: number;
+    oldLat: number;
+    oldLng: number;
+    newLat: number;
+    newLng: number;
+  } | null>(null);
 
   const existingOffice = form.id
     ? data.offices.find((o) => o.id === form.id)
     : undefined;
 
-  async function save() {
+  async function save(confirmLargeShift = false) {
     setBusy(true);
     try {
-      await saveOfficeLocation({
+      const targetLat = Number(form.latitude);
+      const targetLng = Number(form.longitude);
+      const result = await saveOfficeLocation({
         data: {
           ...(form.id ? { id: form.id } : {}),
           name: form.name,
           address: form.address || null,
-          latitude: Number(form.latitude),
-          longitude: Number(form.longitude),
+          latitude: targetLat,
+          longitude: targetLng,
           radiusMeters: Number(form.radiusMeters),
           isActive: form.isActive,
           effectiveDate: form.effectiveDate || null,
           changeReason: form.changeReason || null,
+          confirmLargeShift,
         },
       });
-      toast.success(form.id ? "Office updated." : "Office added.");
+      if (
+        Math.abs(result.office.latitude - targetLat) > 1e-6 ||
+        Math.abs(result.office.longitude - targetLng) > 1e-6
+      ) {
+        throw new Error("Persisted coordinates did not match the requested values.");
+      }
+      toast.success(
+        form.id
+          ? `Office persisted at ${result.office.latitude.toFixed(6)}, ${result.office.longitude.toFixed(6)} (${result.office.radius_meters}m).`
+          : `Office added at ${result.office.latitude.toFixed(6)}, ${result.office.longitude.toFixed(6)}.`,
+      );
       setConfirmDeactivate(false);
+      setConfirmShift(null);
       setForm(BLANK);
       await queryClient.invalidateQueries({ queryKey: ["office-locations"] });
     } catch (error) {
@@ -108,12 +135,22 @@ function OfficeLocationsPage() {
   }
 
   async function useMyPosition() {
+    const deviceCat = classifyDeviceCategory(
+      typeof navigator !== "undefined" ? navigator.userAgent : null,
+      typeof navigator !== "undefined" ? navigator.platform : null,
+    );
+    if (deviceCat.startsWith("desktop_") || deviceCat === "other") {
+      toast.error(
+        "Desktop geolocation is disabled for pinning office coordinates because Wi-Fi/IP lookups can drift by several kilometres. Enter verified map coordinates manually or use a GPS phone outdoors at the office entrance.",
+      );
+      return;
+    }
     setLocating(true);
     try {
       const pos = await readBrowserPosition({ sampleWindowMs: 6500 });
       if (pos.accuracy == null || pos.accuracy > MAX_OFFICE_PIN_ACCURACY_METERS) {
         toast.error(
-          `Blocked coarse location pin (accuracy ±${pos.accuracy != null ? Math.round(pos.accuracy) : "unknown"} m). Desktop IP geolocation can shift pins by kilometres. Enter verified map coordinates manually or use a GPS phone outdoors at the office entrance.`,
+          `Blocked coarse location pin (accuracy ±${pos.accuracy != null ? Math.round(pos.accuracy) : "unknown"} m; must be ≤ ${MAX_OFFICE_PIN_ACCURACY_METERS} m). Enter verified map coordinates manually or retry outdoors.`,
         );
         return;
       }
@@ -136,7 +173,23 @@ function OfficeLocationsPage() {
       setConfirmDeactivate(true);
       return;
     }
-    void save();
+    if (existingOffice) {
+      const shift = evaluateOfficePinShift(
+        { latitude: Number(existingOffice.latitude), longitude: Number(existingOffice.longitude) },
+        { latitude: Number(form.latitude), longitude: Number(form.longitude) },
+      );
+      if (shift.requiresConfirmation) {
+        setConfirmShift({
+          shiftMeters: shift.shiftMeters,
+          oldLat: Number(existingOffice.latitude),
+          oldLng: Number(existingOffice.longitude),
+          newLat: Number(form.latitude),
+          newLng: Number(form.longitude),
+        });
+        return;
+      }
+    }
+    void save(false);
   }
 
   const canSave =
@@ -144,7 +197,8 @@ function OfficeLocationsPage() {
     form.latitude.trim() !== "" &&
     form.longitude.trim() !== "" &&
     !Number.isNaN(Number(form.latitude)) &&
-    !Number.isNaN(Number(form.longitude));
+    !Number.isNaN(Number(form.longitude)) &&
+    (!form.id || form.changeReason.trim().length >= MIN_OFFICE_CHANGE_REASON_LENGTH);
 
   return (
     <AppShell
@@ -296,7 +350,7 @@ function OfficeLocationsPage() {
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="office-reason">
-                    Change reason {form.id ? "(required)" : "(optional)"}
+                    Change reason {form.id ? `(required, min ${MIN_OFFICE_CHANGE_REASON_LENGTH} chars)` : "(optional)"}
                   </Label>
                   <Input
                     id="office-reason"
@@ -364,10 +418,44 @@ function OfficeLocationsPage() {
               disabled={busy}
               onClick={(e) => {
                 e.preventDefault();
-                void save();
+                void save(true);
               }}
             >
               {busy ? "Saving…" : "Deactivate office"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={Boolean(confirmShift)}
+        onOpenChange={(o) => !o && setConfirmShift(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Confirm coordinate shift ({confirmShift?.shiftMeters} m)?</AlertDialogTitle>
+            <AlertDialogDescription>
+              You are moving <span className="font-medium text-foreground">{form.name}</span> from{" "}
+              <span className="tabular-nums font-medium text-foreground">
+                {confirmShift?.oldLat.toFixed(6)}, {confirmShift?.oldLng.toFixed(6)}
+              </span>{" "}
+              to{" "}
+              <span className="tabular-nums font-medium text-foreground">
+                {confirmShift?.newLat.toFixed(6)}, {confirmShift?.newLng.toFixed(6)}
+              </span>
+              . Double-check both Latitude and Longitude so half-edited or desktop IP coordinates do not break WFO check-ins.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={busy}
+              onClick={(e) => {
+                e.preventDefault();
+                void save(true);
+              }}
+            >
+              {busy ? "Saving…" : "Confirm & save coordinates"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

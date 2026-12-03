@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   canManageManualAttendance,
+  deduplicateBulkEntries,
   formatEntrySourceLabel,
   validateManualAttendanceInput,
 } from "../attendance/manual-attendance";
@@ -20,14 +21,9 @@ const baseValidArgs = {
   targetEmploymentStatus: "active",
   workDate: "2026-12-03",
   todayIst: "2026-12-03",
-  actionType: "manual_check_in" as const,
+  actionType: "auto" as const,
   actualTimeHm: "09:20",
   workMode: "wfo",
-  officeLocationId: "03c82365-1084-440a-8959-dc41a357fa04",
-  hasActiveOffices: true,
-  reason: "Office geolocation failed repeatedly due to ISP routing",
-  evidenceRemarks: "Security gate log & floor lead confirmed arrival at 9:20 AM",
-  confirmedVerified: true,
   existingCheckInAt: null,
   existingCheckOutAt: null,
   hasFullDayApprovedLeave: false,
@@ -36,7 +32,7 @@ const baseValidArgs = {
   finalizedOverrideApproved: false,
 };
 
-describe("Manual Attendance RBAC, Validation, Verified Arrival & Safeguards (Items 27–60)", () => {
+describe("Simplified Manual Attendance, Bulk Safety, RBAC & Punctuality (Items 1–33)", () => {
   it("allows ONLY HR, Admin, and Super Admin; blocks Employee, Manager, Lead, and Founder", () => {
     expect(canManageManualAttendance(["hr"], ["attendance:update:all"])).toBe(true);
     expect(canManageManualAttendance(["admin"], ["attendance:update:all"])).toBe(true);
@@ -63,7 +59,6 @@ describe("Manual Attendance RBAC, Validation, Verified Arrival & Safeguards (Ite
     });
     expect(touchSa.ok).toBe(false);
 
-    // Super Admin can manage when target is non-protected, but still blocked from silent self-override
     const selfOverride = validateManualAttendanceInput({
       ...baseValidArgs,
       actorUserId: "hr-1",
@@ -75,8 +70,24 @@ describe("Manual Attendance RBAC, Validation, Verified Arrival & Safeguards (Ite
     }
   });
 
-  it("calculates On Time vs Late strictly from Verified Actual Arrival against effective 9:30 AM shift", () => {
-    // 9:20 AM arrival vs 9:30 AM shift -> On Time
+  it("supports minimal 3-field flow without manual reason/office/checkbox while auto-generating audit metadata", () => {
+    const minimalOk = validateManualAttendanceInput({
+      ...baseValidArgs,
+      actualTimeHm: "09:23",
+    });
+    expect(minimalOk.ok).toBe(true);
+    if (minimalOk.ok) {
+      expect(minimalOk.resolvedActionType).toBe("manual_check_in");
+      expect(minimalOk.arrivalStatus).toBe("on_time");
+      expect(minimalOk.minutesLate).toBe(0);
+      expect(minimalOk.entrySource).toBe("manual_hr_override");
+      expect(minimalOk.auditReason).toBeTruthy();
+      expect(minimalOk.auditEvidence).toBeTruthy();
+      expect(formatEntrySourceLabel(minimalOk.entrySource)).not.toContain("Geofence");
+    }
+  });
+
+  it("calculates On Time vs Late strictly from entered actual arrival time (9:20, 9:30 -> On Time; 9:42 -> Late by 12m)", () => {
     const onTime920 = validateManualAttendanceInput({
       ...baseValidArgs,
       actualTimeHm: "09:20",
@@ -85,13 +96,8 @@ describe("Manual Attendance RBAC, Validation, Verified Arrival & Safeguards (Ite
     if (onTime920.ok) {
       expect(onTime920.arrivalStatus).toBe("on_time");
       expect(onTime920.minutesLate).toBe(0);
-      expect(onTime920.entrySource).toBe("manual_hr_override");
-      expect(formatEntrySourceLabel(onTime920.entrySource)).toBe("Manual HR Override");
-      // Must NOT claim geofence verified!
-      expect(formatEntrySourceLabel(onTime920.entrySource)).not.toContain("Geofence");
     }
 
-    // Exact 9:30 AM -> On Time
     const onTime930 = validateManualAttendanceInput({
       ...baseValidArgs,
       actualTimeHm: "09:30",
@@ -102,67 +108,95 @@ describe("Manual Attendance RBAC, Validation, Verified Arrival & Safeguards (Ite
       expect(onTime930.minutesLate).toBe(0);
     }
 
-    // 9:44 AM arrival vs 9:30 AM shift -> Late by 14 minutes (manual override never blindly marks On Time!)
-    const late944 = validateManualAttendanceInput({
+    const late942 = validateManualAttendanceInput({
       ...baseValidArgs,
-      actualTimeHm: "09:44",
+      actualTimeHm: "09:42",
     });
-    expect(late944.ok).toBe(true);
-    if (late944.ok) {
-      expect(late944.arrivalStatus).toBe("late");
-      expect(late944.minutesLate).toBe(14);
+    expect(late942.ok).toBe(true);
+    if (late942.ok) {
+      expect(late942.arrivalStatus).toBe("late");
+      expect(late942.minutesLate).toBe(12);
     }
   });
 
-  it("enforces mandatory reason, evidence, duplicate check-in protection, check-out ordering, and finalized cycle locks", () => {
-    expect(validateManualAttendanceInput({ ...baseValidArgs, reason: "short" }).ok).toBe(false);
-    expect(validateManualAttendanceInput({ ...baseValidArgs, evidenceRemarks: "ok" }).ok).toBe(false);
-    expect(validateManualAttendanceInput({ ...baseValidArgs, confirmedVerified: false }).ok).toBe(false);
-
-    // Prevent duplicate manual check-in if check-in already exists
-    expect(
-      validateManualAttendanceInput({
-        ...baseValidArgs,
-        actionType: "manual_check_in",
-        existingCheckInAt: "2026-12-03T04:17:00.000Z",
-      }).ok,
-    ).toBe(false);
-
-    // Allow correct_check_in to fix late retry (9:47 AM -> 9:20 AM)
-    const correctRes = validateManualAttendanceInput({
+  it("prevents accidental overwrite unless confirmOverwrite=true, enforces check-out ordering, and locks finalized payroll cycles", () => {
+    // Existing check-in detected in auto mode -> requires explicit overwrite confirmation
+    const unconfirmedOverwrite = validateManualAttendanceInput({
       ...baseValidArgs,
-      actionType: "correct_check_in",
+      actionType: "auto",
       actualTimeHm: "09:20",
       existingCheckInAt: "2026-12-03T04:17:00.000Z", // 9:47 AM IST
+      confirmOverwrite: false,
     });
-    expect(correctRes.ok).toBe(true);
-    if (correctRes.ok) expect(correctRes.arrivalStatus).toBe("on_time");
+    expect(unconfirmedOverwrite.ok).toBe(false);
+    if (!unconfirmedOverwrite.ok) {
+      expect(unconfirmedOverwrite.requiresOverwriteConfirm).toBe(true);
+    }
 
-    // Reject manual check-out earlier than check-in (check-in 9:30 AM, check-out 9:00 AM)
+    // Confirmed overwrite resolves cleanly to correct_check_in and updates punctuality
+    const confirmedOverwrite = validateManualAttendanceInput({
+      ...baseValidArgs,
+      actionType: "auto",
+      actualTimeHm: "09:20",
+      existingCheckInAt: "2026-12-03T04:17:00.000Z",
+      confirmOverwrite: true,
+    });
+    expect(confirmedOverwrite.ok).toBe(true);
+    if (confirmedOverwrite.ok) {
+      expect(confirmedOverwrite.resolvedActionType).toBe("correct_check_in");
+      expect(confirmedOverwrite.arrivalStatus).toBe("on_time");
+    }
+
+    // Reject manual check-out earlier than check-in
     expect(
       validateManualAttendanceInput({
         ...baseValidArgs,
         actionType: "manual_check_out",
         actualTimeHm: "09:00",
-        existingCheckInAt: "2026-12-03T04:00:00.000Z", // 9:30 AM IST
+        existingCheckInAt: "2026-12-03T04:00:00.000Z",
       }).ok,
     ).toBe(false);
 
-    // Block HR inside finalized payroll cycle; allow Super Admin ONLY with explicit finalizedOverrideApproved
+    // Block HR inside finalized payroll cycle; Super Admin needs both confirmation + short note
     expect(
       validateManualAttendanceInput({
         ...baseValidArgs,
         cycleIsFinalized: true,
       }).ok,
     ).toBe(false);
+
     expect(
       validateManualAttendanceInput({
         ...baseValidArgs,
         actorRoles: ["super_admin"],
         cycleIsFinalized: true,
         finalizedOverrideApproved: true,
+        reason: "",
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      validateManualAttendanceInput({
+        ...baseValidArgs,
+        actorRoles: ["super_admin"],
+        cycleIsFinalized: true,
+        finalizedOverrideApproved: true,
+        reason: "Verified retroactive payroll adjustment",
       }).ok,
     ).toBe(true);
+  });
+
+  it("deduplicates bulk entries and preserves distinct per-employee arrival times (9:23, 9:25, 9:27)", () => {
+    const deduped = deduplicateBulkEntries([
+      { targetUserId: "emp-a", actualTimeHm: "09:23" },
+      { targetUserId: "emp-b", actualTimeHm: "09:20" },
+      { targetUserId: "emp-b", actualTimeHm: "09:25" },
+      { targetUserId: "emp-c", actualTimeHm: "09:27" },
+    ]);
+    expect(deduped).toHaveLength(3);
+    expect(deduped.find((e) => e.targetUserId === "emp-a")?.actualTimeHm).toBe("09:23");
+    expect(deduped.find((e) => e.targetUserId === "emp-b")?.actualTimeHm).toBe("09:25");
+    expect(deduped.find((e) => e.targetUserId === "emp-c")?.actualTimeHm).toBe("09:27");
   });
 
   it("reconciles Expected / Checked In / Not Checked In / On Time / Late counters and multi-project views cleanly", () => {

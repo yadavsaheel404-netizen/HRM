@@ -115,7 +115,12 @@ export type StageAuthEvaluation = {
   reason: string | null;
 };
 
-export type RequestQueueTab = "reporting_mine" | "hr_final" | "all" | "completed";
+export type RequestQueueTab =
+  | "reporting_mine"
+  | "hr_final"
+  | "withdrawal_reviews"
+  | "all"
+  | "completed";
 
 /** True for legacy requests where HR approved Stage 2 before Stage 1 was completed. */
 export function isLegacyOutOfOrderApproval(
@@ -294,16 +299,31 @@ export function matchesRequestQueueTab(args: {
   requestStatus: string;
   reportingAuth: StageAuthEvaluation;
   hrAuth: StageAuthEvaluation;
+  withdrawalStatus?: string | null;
+  canReviewWithdrawal?: boolean;
 }): boolean {
-  const { tab, requestStatus, reportingAuth, hrAuth } = args;
+  const {
+    tab,
+    requestStatus,
+    reportingAuth,
+    hrAuth,
+    withdrawalStatus = "none",
+    canReviewWithdrawal = false,
+  } = args;
+  const hasPendingWithdrawal =
+    requestStatus === "approved" && withdrawalStatus === "pending_hr_review";
+
   if (tab === "reporting_mine") {
     return requestStatus === "pending" && reportingAuth.canAct;
   }
   if (tab === "hr_final") {
     return requestStatus === "pending" && hrAuth.canAct;
   }
+  if (tab === "withdrawal_reviews") {
+    return hasPendingWithdrawal && canReviewWithdrawal;
+  }
   if (tab === "completed") {
-    return requestStatus !== "pending";
+    return requestStatus !== "pending" && !hasPendingWithdrawal;
   }
   return true;
 }

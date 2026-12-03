@@ -14,6 +14,11 @@ import {
   type RequestDurationType,
 } from "./half-day";
 
+import {
+  normalizeWithdrawalStatus,
+  type WithdrawalReviewStatus,
+} from "./request-withdrawal";
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type LooseClient = SupabaseClient<any>;
 
@@ -22,6 +27,9 @@ export const BASE_REQUEST_SELECT =
 
 export const EXTENDED_REQUEST_SELECT =
   `${BASE_REQUEST_SELECT}, duration_type, half_day_session, session_start_time, session_end_time, effective_shift_start, effective_shift_end`;
+
+export const WITHDRAWAL_REQUEST_SELECT =
+  `${EXTENDED_REQUEST_SELECT}, withdrawal_status, withdrawal_requested_at, withdrawal_requested_by, withdrawal_reason, withdrawal_reviewed_at, withdrawal_reviewed_by, withdrawal_review_note, withdrawn_at, withdrawn_by, prior_status`;
 
 export type SafeRequestRecord = {
   id: string;
@@ -44,6 +52,16 @@ export type SafeRequestRecord = {
   session_end_time: string | null;
   effective_shift_start: string | null;
   effective_shift_end: string | null;
+  withdrawal_status: WithdrawalReviewStatus;
+  withdrawal_requested_at: string | null;
+  withdrawal_requested_by: string | null;
+  withdrawal_reason: string | null;
+  withdrawal_reviewed_at: string | null;
+  withdrawal_reviewed_by: string | null;
+  withdrawal_review_note: string | null;
+  withdrawn_at: string | null;
+  withdrawn_by: string | null;
+  prior_status: string | null;
 };
 
 export function hydrateRequestRecord(raw: Record<string, unknown>): SafeRequestRecord {
@@ -68,23 +86,47 @@ export function hydrateRequestRecord(raw: Record<string, unknown>): SafeRequestR
     session_end_time: (raw["session_end_time"] as string | null) ?? null,
     effective_shift_start: (raw["effective_shift_start"] as string | null) ?? null,
     effective_shift_end: (raw["effective_shift_end"] as string | null) ?? null,
+    withdrawal_status: normalizeWithdrawalStatus(raw["withdrawal_status"]),
+    withdrawal_requested_at: (raw["withdrawal_requested_at"] as string | null) ?? null,
+    withdrawal_requested_by: (raw["withdrawal_requested_by"] as string | null) ?? null,
+    withdrawal_reason: (raw["withdrawal_reason"] as string | null) ?? null,
+    withdrawal_reviewed_at: (raw["withdrawal_reviewed_at"] as string | null) ?? null,
+    withdrawal_reviewed_by: (raw["withdrawal_reviewed_by"] as string | null) ?? null,
+    withdrawal_review_note: (raw["withdrawal_review_note"] as string | null) ?? null,
+    withdrawn_at: (raw["withdrawn_at"] as string | null) ?? null,
+    withdrawn_by: (raw["withdrawn_by"] as string | null) ?? null,
+    prior_status: (raw["prior_status"] as string | null) ?? null,
   };
 }
 
 /**
- * Selects from `public.requests` using the extended column set when available,
- * gracefully falling back to base columns if the half-day migration hasn't run yet.
+ * Selects from `public.requests` using the fullest available column set
+ * (withdrawal -> half-day extended -> base), gracefully degrading if a newer
+ * migration hasn't run yet.
  */
 export async function queryRequestsSafe(
   client: SupabaseClient<Database> | LooseClient,
   applyFilters: (query: any, selectCols: string) => any,
-): Promise<{ rows: SafeRequestRecord[]; hasHalfDayColumns: boolean }> {
+): Promise<{ rows: SafeRequestRecord[]; hasHalfDayColumns: boolean; hasWithdrawalColumns: boolean }> {
   const loose = client as unknown as LooseClient;
+  const fullRes = await applyFilters(loose.from("requests"), WITHDRAWAL_REQUEST_SELECT);
+  if (!fullRes.error) {
+    return {
+      rows: ((fullRes.data ?? []) as Record<string, unknown>[]).map(hydrateRequestRecord),
+      hasHalfDayColumns: true,
+      hasWithdrawalColumns: true,
+    };
+  }
+  if (!isMissingSchemaResourceError(fullRes.error)) {
+    throw fullRes.error;
+  }
+
   const extRes = await applyFilters(loose.from("requests"), EXTENDED_REQUEST_SELECT);
   if (!extRes.error) {
     return {
       rows: ((extRes.data ?? []) as Record<string, unknown>[]).map(hydrateRequestRecord),
       hasHalfDayColumns: true,
+      hasWithdrawalColumns: false,
     };
   }
   if (!isMissingSchemaResourceError(extRes.error)) {
@@ -96,6 +138,7 @@ export async function queryRequestsSafe(
   return {
     rows: ((baseRes.data ?? []) as Record<string, unknown>[]).map(hydrateRequestRecord),
     hasHalfDayColumns: false,
+    hasWithdrawalColumns: false,
   };
 }
 

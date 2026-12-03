@@ -2,7 +2,11 @@ import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { loadActor } from "./actor.server";
 import { writeAudit } from "./audit.server";
-import { isValidOfficeCoordinateConfig } from "./geo";
+import {
+  evaluateOfficePinShift,
+  isValidOfficeCoordinateConfig,
+  MIN_OFFICE_CHANGE_REASON_LENGTH,
+} from "./geo";
 import { OFFICE_SELECT } from "./locations.server";
 import { isMissingSchemaResourceError } from "./schema-compat.server";
 import { loadProtectedAccountIds } from "./work-type.server";
@@ -81,6 +85,7 @@ export type OfficeLocationInput = {
   isActive: boolean;
   effectiveDate?: string | null;
   changeReason?: string | null;
+  confirmLargeShift?: boolean;
 };
 
 export const saveOfficeLocation = createServerFn({ method: "POST" })
@@ -93,8 +98,10 @@ export const saveOfficeLocation = createServerFn({ method: "POST" })
       throw new Error("Longitude must be between -180 and 180.");
     if (!Number.isFinite(input.radiusMeters) || input.radiusMeters < 20 || input.radiusMeters > 5000)
       throw new Error("The radius must be between 20 and 5000 metres.");
-    if (input.id && !(input.changeReason ?? "").trim()) {
-      throw new Error("Provide a change reason before updating an existing office geofence.");
+    if (input.id && (input.changeReason ?? "").trim().length < MIN_OFFICE_CHANGE_REASON_LENGTH) {
+      throw new Error(
+        `Provide a meaningful change reason (at least ${MIN_OFFICE_CHANGE_REASON_LENGTH} characters) before updating an existing office geofence.`,
+      );
     }
     return input;
   })
@@ -132,6 +139,19 @@ export const saveOfficeLocation = createServerFn({ method: "POST" })
             .maybeSingle()
         ).data
       : null;
+
+    const shiftInfo = previousRow
+      ? evaluateOfficePinShift(
+          { latitude: Number(previousRow.latitude), longitude: Number(previousRow.longitude) },
+          { latitude: data.latitude, longitude: data.longitude },
+        )
+      : null;
+
+    if (shiftInfo?.requiresConfirmation && !data.confirmLargeShift) {
+      throw new Error(
+        `This edit moves the office geofence pin by ${shiftInfo.shiftMeters} m. Explicitly confirm the coordinate change to avoid accidental or partial overwrites.`,
+      );
+    }
 
     const basePayload = {
       name: data.name.trim(),
@@ -195,6 +215,8 @@ export const saveOfficeLocation = createServerFn({ method: "POST" })
       detail: {
         previous: previousRow,
         next: extendedPayload,
+        shift_meters: shiftInfo?.shiftMeters ?? 0,
+        large_shift_confirmed: Boolean(data.confirmLargeShift),
       },
     });
 

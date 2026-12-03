@@ -114,13 +114,16 @@ function renderArrivalBadge(row: OversightRow) {
   }
 }
 
-function renderStatusFlags(row: OversightRow) {
+function renderStatusFlags(row: OversightRow, showEditedBadge = false) {
   return (
     <div className="flex flex-wrap items-center gap-1">
       {renderArrivalBadge(row)}
-      {row.isManualOverride ? (
-        <span className="inline-flex items-center rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
-          {row.entrySourceLabel}
+      {showEditedBadge && row.isManualOverride ? (
+        <span
+          title={row.entrySourceLabel}
+          className="inline-flex items-center rounded-full border border-neutral-300 bg-neutral-100 px-2 py-0.5 text-[10px] font-medium text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"
+        >
+          Edited
         </span>
       ) : null}
       {row.halfDayLeaveSession ? (
@@ -261,7 +264,7 @@ export function AttendanceMonitoringTable({
                     </p>
                   </div>
                 </div>
-                {renderStatusFlags(row)}
+                {renderStatusFlags(row, canManualOverride)}
               </div>
 
               <div className="grid grid-cols-2 gap-2 mt-3 pt-3 border-t text-xs">
@@ -406,7 +409,7 @@ export function AttendanceMonitoringTable({
 
                     {/* Arrival Status */}
                     <td className="py-3 px-3">
-                      {renderStatusFlags(row)}
+                      {renderStatusFlags(row, canManualOverride)}
                     </td>
 
                     {/* Check-Out */}
@@ -496,7 +499,7 @@ export function AttendanceMonitoringTable({
                             {canManualOverride && onManualOverride ? (
                               <DropdownMenuItem onClick={() => onManualOverride(row)}>
                                 <Clock className="size-4 mr-2" />
-                                Correct Attendance / Manual Check-In
+                                {row.checkInAt ? "Edit Attendance" : "Mark Attendance"}
                               </DropdownMenuItem>
                             ) : null}
                             {row.eodReport && onReviewEod ? (

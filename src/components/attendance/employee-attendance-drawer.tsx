@@ -213,8 +213,12 @@ export function EmployeeAttendanceDrawer({
               row.projectWorkMinutes != null) && (
               <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
                 {row.isManualOverride ? (
-                  <Badge variant="outline" className="border-primary/40 bg-primary/10 text-primary text-[10px]">
-                    {row.entrySourceLabel}
+                  <Badge
+                    variant="outline"
+                    title={row.entrySourceLabel}
+                    className="border-neutral-300 bg-neutral-100 text-neutral-700 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 text-[10px]"
+                  >
+                    Edited
                   </Badge>
                 ) : null}
                 {row.leaveStatusLabel ? (

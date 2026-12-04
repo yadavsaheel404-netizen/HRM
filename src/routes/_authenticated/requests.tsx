@@ -1,7 +1,7 @@
 import { createFileRoute, useSearch } from "@tanstack/react-router";
 import { useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowRight, CheckCircle2, Clock, Info, UserCheck } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ArrowRight, CheckCircle2, Clock, Info, Loader2, UserCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { errorToAccessScreen } from "@/components/access-denied";
@@ -354,7 +354,9 @@ function RequestsPage() {
     requiresFinalizedOverride: boolean;
   } | null>(null);
   const [withdrawReason, setWithdrawReason] = useState("");
+  const [withdrawError, setWithdrawError] = useState<string | null>(null);
   const [withdrawFinalizedConfirm, setWithdrawFinalizedConfirm] = useState(false);
+  const withdrawSubmittingRef = useRef(false);
   const [confirmReject, setConfirmReject] = useState<{
     requestId: string;
     tier: "lead" | "hr";
@@ -410,22 +412,33 @@ function RequestsPage() {
   }
 
   async function handleRequestWithdrawal() {
-    if (!confirmWithdrawRequest) return;
+    if (!confirmWithdrawRequest || withdrawSubmittingRef.current) return;
+    withdrawSubmittingRef.current = true;
+    setWithdrawError(null);
     setBusy(true);
     try {
-      await requestApprovedWithdrawal({
+      const res = await requestApprovedWithdrawal({
         data: {
           requestId: confirmWithdrawRequest.id,
           reason: withdrawReason,
         },
       });
-      toast.success("Withdrawal request submitted for HR review.");
+      toast.success(
+        res?.alreadyRequested
+          ? "Withdrawal Requested — Awaiting HR Review."
+          : "Withdrawal Requested — Awaiting HR Review.",
+      );
       setConfirmWithdrawRequest(null);
       setWithdrawReason("");
+      setWithdrawError(null);
       await refresh();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not submit the withdrawal request.");
+      const msg =
+        error instanceof Error ? error.message : "Could not submit the withdrawal request.";
+      setWithdrawError(msg);
+      toast.error(msg);
     } finally {
+      withdrawSubmittingRef.current = false;
       setBusy(false);
     }
   }
@@ -455,7 +468,9 @@ function RequestsPage() {
   }
 
   async function handleWithdrawApproved() {
-    if (!confirmWithdrawApproved) return;
+    if (!confirmWithdrawApproved || withdrawSubmittingRef.current) return;
+    withdrawSubmittingRef.current = true;
+    setWithdrawError(null);
     setBusy(true);
     try {
       await withdrawApprovedRequest({
@@ -468,11 +483,16 @@ function RequestsPage() {
       toast.success("Approved request withdrawn; prior approval and attendance history preserved.");
       setConfirmWithdrawApproved(null);
       setWithdrawReason("");
+      setWithdrawError(null);
       setWithdrawFinalizedConfirm(false);
       await refresh();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not withdraw the approved request.");
+      const msg =
+        error instanceof Error ? error.message : "Could not withdraw the approved request.";
+      setWithdrawError(msg);
+      toast.error(msg);
     } finally {
+      withdrawSubmittingRef.current = false;
       setBusy(false);
     }
   }
@@ -561,7 +581,7 @@ function RequestsPage() {
                         <div className="flex flex-wrap items-center gap-1.5">
                           {request.status === "approved" &&
                           request.withdrawal_status === "pending_hr_review" ? (
-                            <Badge variant="warning">Withdrawal Pending HR Review</Badge>
+                            <Badge variant="warning">Withdrawal Requested — Awaiting HR Review</Badge>
                           ) : null}
                           <Badge variant={requestBadgeVariant(request.status)}>
                             {(REQUEST_STATUS_LABELS as Record<string, string>)[request.status] ??
@@ -576,7 +596,11 @@ function RequestsPage() {
                       request.withdrawal_status === "pending_hr_review" ? (
                         <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
                           <span className="font-semibold">
-                            Withdrawal requested on {formatIst(request.withdrawal_requested_at)} (awaiting HR review):
+                            Withdrawal Requested — Awaiting HR Review
+                            {request.withdrawal_requested_at
+                              ? ` (submitted ${formatIst(request.withdrawal_requested_at)})`
+                              : ""}
+                            :
                           </span>{" "}
                           {request.withdrawal_reason || "—"}
                         </div>
@@ -632,6 +656,7 @@ function RequestsPage() {
                           disabled={busy}
                           onClick={() => {
                             setWithdrawReason("");
+                            setWithdrawError(null);
                             setConfirmWithdrawRequest({
                               id: request.id,
                               label: `${durLabel} (${request.start_date === request.end_date ? request.start_date : `${request.start_date} → ${request.end_date}`})`,
@@ -800,7 +825,7 @@ function RequestsPage() {
                         <div className="flex flex-wrap items-center gap-1.5">
                           {request.status === "approved" &&
                           request.withdrawal_status === "pending_hr_review" ? (
-                            <Badge variant="warning">Withdrawal Pending HR Review</Badge>
+                            <Badge variant="warning">Withdrawal Requested — Awaiting HR Review</Badge>
                           ) : null}
                           <Badge variant={requestBadgeVariant(request.status)}>
                             {(REQUEST_STATUS_LABELS as Record<string, string>)[request.status] ??
@@ -1129,6 +1154,7 @@ function RequestsPage() {
                             disabled={busy}
                             onClick={() => {
                               setWithdrawReason("");
+                              setWithdrawError(null);
                               setWithdrawFinalizedConfirm(false);
                               setConfirmWithdrawApproved({
                                 id: request.id,
@@ -1374,13 +1400,14 @@ function RequestsPage() {
       <AlertDialog
         open={Boolean(confirmWithdrawRequest)}
         onOpenChange={(o) => {
-          if (!o) {
+          if (!o && !busy) {
             setConfirmWithdrawRequest(null);
             setWithdrawReason("");
+            setWithdrawError(null);
           }
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent className="max-h-[90dvh] overflow-y-auto">
           <AlertDialogHeader>
             <AlertDialogTitle>Request withdrawal of approved request?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -1397,13 +1424,25 @@ function RequestsPage() {
                 {confirmWithdrawRequest.attendanceSummary}
               </p>
             ) : null}
+            {withdrawError ? (
+              <div
+                role="alert"
+                className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive break-words"
+              >
+                {withdrawError}
+              </div>
+            ) : null}
             <div className="space-y-1.5">
               <Label htmlFor="request-withdrawal-reason">Reason for withdrawal (required)</Label>
               <Textarea
                 id="request-withdrawal-reason"
                 rows={3}
+                disabled={busy}
                 value={withdrawReason}
-                onChange={(e) => setWithdrawReason(e.target.value)}
+                onChange={(e) => {
+                  setWithdrawReason(e.target.value);
+                  if (withdrawError) setWithdrawError(null);
+                }}
                 placeholder="Explain why you want to withdraw this approved request (minimum 6 characters)"
               />
             </div>
@@ -1417,7 +1456,14 @@ function RequestsPage() {
                 void handleRequestWithdrawal();
               }}
             >
-              {busy ? "Submitting…" : "Submit withdrawal request"}
+              {busy ? (
+                <>
+                  <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                  Submitting…
+                </>
+              ) : (
+                "Submit withdrawal request"
+              )}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -1426,14 +1472,15 @@ function RequestsPage() {
       <AlertDialog
         open={Boolean(confirmWithdrawApproved)}
         onOpenChange={(o) => {
-          if (!o) {
+          if (!o && !busy) {
             setConfirmWithdrawApproved(null);
             setWithdrawReason("");
+            setWithdrawError(null);
             setWithdrawFinalizedConfirm(false);
           }
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent className="max-h-[90dvh] overflow-y-auto">
           <AlertDialogHeader>
             <AlertDialogTitle>Withdraw approved request?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -1454,13 +1501,25 @@ function RequestsPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <div className="space-y-3 py-1">
+            {withdrawError ? (
+              <div
+                role="alert"
+                className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive break-words"
+              >
+                {withdrawError}
+              </div>
+            ) : null}
             <div className="space-y-1.5">
               <Label htmlFor="approved-withdraw-reason">Withdrawal reason (required)</Label>
               <Textarea
                 id="approved-withdraw-reason"
                 rows={3}
+                disabled={busy}
                 value={withdrawReason}
-                onChange={(e) => setWithdrawReason(e.target.value)}
+                onChange={(e) => {
+                  setWithdrawReason(e.target.value);
+                  if (withdrawError) setWithdrawError(null);
+                }}
                 placeholder="Explain why this approved request is being withdrawn (minimum 6 characters)"
               />
             </div>

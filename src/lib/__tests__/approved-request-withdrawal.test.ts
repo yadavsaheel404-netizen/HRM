@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   canActorDirectlyWithdraw,
@@ -8,6 +10,12 @@ import {
   evaluateWithdrawalReviewDecision,
   planAttendanceReconciliationOnWithdrawal,
 } from "../requests/request-withdrawal";
+import {
+  parseRequestRowsResponse,
+  parseSingleRequestResponse,
+  queryRequestByIdSafe,
+  queryRequestsSafe,
+} from "../requests/requests-schema.server";
 import { matchesRequestQueueTab } from "../request-routing";
 import { resolveEffectiveDailySchedule } from "../requests/half-day";
 import { validateRequestSubmissionConflict } from "../requests/request-conflicts";
@@ -445,5 +453,168 @@ describe("Priority 1: Office Locations Hardening & AV HUB Geofence Verification"
         nowMs,
       ),
     ).toThrow(/outside the office radius/i);
+  });
+});
+
+describe("Withdrawal Query Contract, Error Propagation & Non-Recursive RLS Safety", () => {
+  const sampleRow = {
+    id: "dfddc0e4-2684-4215-9ca5-3f718273c3f6",
+    user_id: "8b76fbc7-010b-4d92-9b09-6968eba693d3",
+    request_type: "leave",
+    duration_type: "full_day",
+    start_date: "2026-12-04",
+    end_date: "2026-12-04",
+    reason: "Personal work",
+    status: "approved",
+    withdrawal_status: "none",
+    submitted_at: "2026-12-04T03:58:03.591Z",
+    created_at: "2026-12-04T03:58:03.591Z",
+  };
+
+  function makeMockClient(handler: (cols: string, singleMode: boolean) => { data: unknown; error: unknown }) {
+    return {
+      from() {
+        let selectedCols = "";
+        const builder: any = {
+          select(cols: string) {
+            selectedCols = cols;
+            return builder;
+          },
+          eq() {
+            return builder;
+          },
+          order() {
+            return builder;
+          },
+          then(resolve: (val: unknown) => void) {
+            resolve(handler(selectedCols, false));
+          },
+          maybeSingle() {
+            return Promise.resolve(handler(selectedCols, true));
+          },
+        };
+        return builder;
+      },
+    } as any;
+  }
+
+  it("handles .maybeSingle() single-object return cleanly without '.map is not a function'", async () => {
+    const mockClient = makeMockClient(() => ({ data: { ...sampleRow }, error: null }));
+    const res = await queryRequestByIdSafe(mockClient, sampleRow.id);
+    expect(res.hasWithdrawalColumns).toBe(true);
+    expect(res.hasHalfDayColumns).toBe(true);
+    expect(res.row?.id).toBe(sampleRow.id);
+    expect(res.row?.status).toBe("approved");
+    expect(res.row?.withdrawal_status).toBe("none");
+
+    // Empty / not found single lookup returns null cleanly
+    const notFoundClient = makeMockClient(() => ({ data: null, error: null }));
+    const emptyRes = await queryRequestByIdSafe(notFoundClient, "missing-id");
+    expect(emptyRes.row).toBeNull();
+  });
+
+  it("validates array vs single-object contracts and never hides real DB/RLS errors (e.g. 42501 or 42P17)", async () => {
+    // Array query given an accidental single object throws clear contract error (NOT '.map is not a function')
+    expect(() => parseRequestRowsResponse(sampleRow, "withdrawal")).toThrow(
+      /Unexpected non-array response/i,
+    );
+    expect(() => parseSingleRequestResponse([sampleRow], "withdrawal")).toThrow(
+      /Unexpected response shape while loading single request/i,
+    );
+
+    const accidentalSingleInList = makeMockClient(() => ({ data: sampleRow, error: null }));
+    await expect(
+      queryRequestsSafe(accidentalSingleInList, (t, cols) => t.select(cols)),
+    ).rejects.toThrow(/Unexpected non-array response/i);
+
+    // Schema fallback on 42703 missing column works cleanly on single-row queries too
+    const legacyClient = makeMockClient((cols) => {
+      if (cols.includes("withdrawal_status")) {
+        return { data: null, error: { code: "42703", message: "column withdrawal_status does not exist" } };
+      }
+      return { data: { ...sampleRow }, error: null };
+    });
+    const fallbackRes = await queryRequestByIdSafe(legacyClient, sampleRow.id);
+    expect(fallbackRes.hasWithdrawalColumns).toBe(false);
+    expect(fallbackRes.row?.id).toBe(sampleRow.id);
+
+    // Real RLS / recursion error must propagate verbatim and NEVER be masked
+    const rlsClient = makeMockClient(() => ({
+      data: null,
+      error: { code: "42P17", message: "infinite recursion detected in policy for relation requests" },
+    }));
+    await expect(queryRequestByIdSafe(rlsClient, sampleRow.id)).rejects.toMatchObject({
+      code: "42P17",
+    });
+  });
+
+  it("supports all 4 approved leave/WFH variants and prevents recursive RLS in migration SQL", () => {
+    const emp = "emp-user-1";
+    const hr = "hr-user-2";
+    const variants = [
+      { type: "leave", duration: "full_day" },
+      { type: "leave", duration: "half_day" },
+      { type: "wfh", duration: "full_day" },
+      { type: "wfh", duration: "half_day" },
+    ] as const;
+
+    for (const v of variants) {
+      const submitRes = evaluateRequestWithdrawalSubmission({
+        actorUserId: emp,
+        actorRoles: ["employee"],
+        actorPermissions: ["requests:submit:self"],
+        requestUserId: emp,
+        requestStatus: "approved",
+        requestType: v.type,
+        withdrawalStatus: "none",
+        startDate: "2026-12-04",
+        endDate: "2026-12-04",
+        reason: "Mistakenly requested wrong work mode",
+      });
+      expect(submitRes.ok).toBe(true);
+
+      // Re-submission allowed cleanly after HR rejection, blocked during pending_hr_review
+      const hrApprove = evaluateWithdrawalReviewDecision({
+        actorUserId: hr,
+        actorRoles: ["hr"],
+        actorPermissions: ["requests:approve:hr"],
+        requestUserId: emp,
+        requestStatus: "approved",
+        requestType: v.type,
+        withdrawalStatus: "pending_hr_review",
+        startDate: "2026-12-04",
+        endDate: "2026-12-04",
+        decision: "approved",
+      });
+      expect(hrApprove.ok).toBe(true);
+
+      const hrReject = evaluateWithdrawalReviewDecision({
+        actorUserId: hr,
+        actorRoles: ["hr"],
+        actorPermissions: ["requests:approve:hr"],
+        requestUserId: emp,
+        requestStatus: "approved",
+        requestType: v.type,
+        withdrawalStatus: "pending_hr_review",
+        startDate: "2026-12-04",
+        endDate: "2026-12-04",
+        decision: "rejected",
+        note: "Payroll roster already locked",
+      });
+      expect(hrReject.ok).toBe(true);
+    }
+
+    // Verify loadWithdrawalContext in requests.functions.ts uses queryRequestByIdSafe (no .maybeSingle inside queryRequestsSafe)
+    const fnSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/requests.functions.ts"), "utf8");
+    expect(fnSrc).toContain("queryRequestByIdSafe(admin, requestId)");
+    expect(fnSrc).not.toMatch(/queryRequestsSafe\([\s\S]{0,160}\.maybeSingle\(\)/);
+
+    // Verify withdrawal migration policy has no recursive self-query on public.requests (42P17 guard)
+    const migSql = fs.readFileSync(
+      path.resolve(process.cwd(), "supabase/migrations/20261204100000_approved_request_withdrawal.sql"),
+      "utf8",
+    );
+    const policyBlock = migSql.slice(migSql.indexOf("CREATE POLICY requests_update_self_request_withdrawal"));
+    expect(policyBlock).not.toMatch(/FROM\s+public\.requests/i);
   });
 });

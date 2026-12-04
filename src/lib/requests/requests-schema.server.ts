@@ -99,10 +99,43 @@ export function hydrateRequestRecord(raw: Record<string, unknown>): SafeRequestR
   };
 }
 
+export function parseRequestRowsResponse(
+  data: unknown,
+  selectTier: string,
+): SafeRequestRecord[] {
+  if (data == null) return [];
+  if (!Array.isArray(data)) {
+    throw new Error(
+      `Unexpected non-array response while loading requests (${selectTier}).`,
+    );
+  }
+  return data.map((row, index) => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      throw new Error(
+        `Unexpected request row shape at index ${index} (${selectTier}).`,
+      );
+    }
+    return hydrateRequestRecord(row as Record<string, unknown>);
+  });
+}
+
+export function parseSingleRequestResponse(
+  data: unknown,
+  selectTier: string,
+): SafeRequestRecord | null {
+  if (data == null) return null;
+  if (typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(
+      `Unexpected response shape while loading single request (${selectTier}).`,
+    );
+  }
+  return hydrateRequestRecord(data as Record<string, unknown>);
+}
+
 /**
- * Selects from `public.requests` using the fullest available column set
+ * Selects multiple rows from `public.requests` using the fullest available column set
  * (withdrawal -> half-day extended -> base), gracefully degrading if a newer
- * migration hasn't run yet.
+ * migration hasn't run yet. Expects an array response (do NOT pass `.single()` / `.maybeSingle()`).
  */
 export async function queryRequestsSafe(
   client: SupabaseClient<Database> | LooseClient,
@@ -112,7 +145,7 @@ export async function queryRequestsSafe(
   const fullRes = await applyFilters(loose.from("requests"), WITHDRAWAL_REQUEST_SELECT);
   if (!fullRes.error) {
     return {
-      rows: ((fullRes.data ?? []) as Record<string, unknown>[]).map(hydrateRequestRecord),
+      rows: parseRequestRowsResponse(fullRes.data, "withdrawal"),
       hasHalfDayColumns: true,
       hasWithdrawalColumns: true,
     };
@@ -124,7 +157,7 @@ export async function queryRequestsSafe(
   const extRes = await applyFilters(loose.from("requests"), EXTENDED_REQUEST_SELECT);
   if (!extRes.error) {
     return {
-      rows: ((extRes.data ?? []) as Record<string, unknown>[]).map(hydrateRequestRecord),
+      rows: parseRequestRowsResponse(extRes.data, "extended"),
       hasHalfDayColumns: true,
       hasWithdrawalColumns: false,
     };
@@ -136,7 +169,62 @@ export async function queryRequestsSafe(
   const baseRes = await applyFilters(loose.from("requests"), BASE_REQUEST_SELECT);
   if (baseRes.error) throw baseRes.error;
   return {
-    rows: ((baseRes.data ?? []) as Record<string, unknown>[]).map(hydrateRequestRecord),
+    rows: parseRequestRowsResponse(baseRes.data, "base"),
+    hasHalfDayColumns: false,
+    hasWithdrawalColumns: false,
+  };
+}
+
+/**
+ * Selects a single row from `public.requests` by ID using `.maybeSingle()`,
+ * validating the single-object contract and degrading gracefully across schema tiers.
+ */
+export async function queryRequestByIdSafe(
+  client: SupabaseClient<Database> | LooseClient,
+  requestId: string,
+): Promise<{ row: SafeRequestRecord | null; hasHalfDayColumns: boolean; hasWithdrawalColumns: boolean }> {
+  const loose = client as unknown as LooseClient;
+
+  const fullRes = await loose
+    .from("requests")
+    .select(WITHDRAWAL_REQUEST_SELECT)
+    .eq("id", requestId)
+    .maybeSingle();
+  if (!fullRes.error) {
+    return {
+      row: parseSingleRequestResponse(fullRes.data, "withdrawal"),
+      hasHalfDayColumns: true,
+      hasWithdrawalColumns: true,
+    };
+  }
+  if (!isMissingSchemaResourceError(fullRes.error)) {
+    throw fullRes.error;
+  }
+
+  const extRes = await loose
+    .from("requests")
+    .select(EXTENDED_REQUEST_SELECT)
+    .eq("id", requestId)
+    .maybeSingle();
+  if (!extRes.error) {
+    return {
+      row: parseSingleRequestResponse(extRes.data, "extended"),
+      hasHalfDayColumns: true,
+      hasWithdrawalColumns: false,
+    };
+  }
+  if (!isMissingSchemaResourceError(extRes.error)) {
+    throw extRes.error;
+  }
+
+  const baseRes = await loose
+    .from("requests")
+    .select(BASE_REQUEST_SELECT)
+    .eq("id", requestId)
+    .maybeSingle();
+  if (baseRes.error) throw baseRes.error;
+  return {
+    row: parseSingleRequestResponse(baseRes.data, "base"),
     hasHalfDayColumns: false,
     hasWithdrawalColumns: false,
   };

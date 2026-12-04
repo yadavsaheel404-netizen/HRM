@@ -40,6 +40,7 @@ import {
   EXTENDED_REQUEST_SELECT,
   WITHDRAWAL_REQUEST_SELECT,
   hydrateRequestRecord,
+  queryRequestByIdSafe,
   queryRequestsSafe,
   type SafeRequestRecord,
 } from "./requests/requests-schema.server";
@@ -1264,10 +1265,13 @@ async function loadWithdrawalContext(requestId: string) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const admin = supabaseAdmin as unknown as SupabaseClient<any>;
 
-  const reqRes = await queryRequestsSafe(admin, (table, cols) =>
-    table.select(cols).eq("id", requestId).maybeSingle(),
-  );
-  const reqRow = reqRes.rows[0] ?? null;
+  const reqRes = await queryRequestByIdSafe(admin, requestId);
+  if (!reqRes.hasWithdrawalColumns) {
+    throw new Error(
+      "Approved-request withdrawal requires database migration 20261204100000_approved_request_withdrawal.sql to be deployed.",
+    );
+  }
+  const reqRow = reqRes.row;
   if (!reqRow) {
     throw new Error("Request not found.");
   }
@@ -1291,7 +1295,7 @@ async function loadWithdrawalContext(requestId: string) {
   ]);
 
   if (attRes.error) throw attRes.error;
-  const coveredDays = (attRes.data ?? []) as Array<{
+  const coveredDays = (Array.isArray(attRes.data) ? attRes.data : []) as Array<{
     id: string;
     work_date: string;
     exception_type: string;
@@ -1301,7 +1305,10 @@ async function loadWithdrawalContext(requestId: string) {
   }>;
 
   const finalizedCycleKeys = new Set<string>();
-  if (!cycleRes.error && cycleRes.data) {
+  if (cycleRes.error && !isMissingSchemaResourceError(cycleRes.error)) {
+    throw cycleRes.error;
+  }
+  if (!cycleRes.error && Array.isArray(cycleRes.data)) {
     for (const p of cycleRes.data as Array<{ cycle_key: string; status: string }>) {
       if (p.status === "finalized") finalizedCycleKeys.add(p.cycle_key);
     }
@@ -1399,6 +1406,16 @@ export const requestApprovedWithdrawal = createServerFn({ method: "POST" })
     ]);
     const protectedIds = await loadProtectedAccountIds(supabase);
 
+    // Idempotent check: if this employee already has a pending HR withdrawal review on this approved request,
+    // return cleanly without creating duplicate notifications or throwing a confusing error.
+    if (
+      ctx.reqRow.user_id === userId &&
+      ctx.reqRow.status === "approved" &&
+      ctx.reqRow.withdrawal_status === "pending_hr_review"
+    ) {
+      return { request: ctx.reqRow, notified: 0, alreadyRequested: true };
+    }
+
     const validation = evaluateRequestWithdrawalSubmission({
       actorUserId: userId,
       actorRoles: actor.roles,
@@ -1435,7 +1452,16 @@ export const requestApprovedWithdrawal = createServerFn({ method: "POST" })
 
     if (updateRes.error) throwIfMissingWithdrawalMigration(updateRes.error);
     if (!updateRes.data) {
-      throw new Error("A withdrawal request is already pending HR review or the request status changed.");
+      const latestRes = await queryRequestByIdSafe(ctx.admin, ctx.reqRow.id);
+      if (
+        latestRes.row &&
+        latestRes.row.user_id === userId &&
+        latestRes.row.status === "approved" &&
+        latestRes.row.withdrawal_status === "pending_hr_review"
+      ) {
+        return { request: latestRes.row, notified: 0, alreadyRequested: true };
+      }
+      throw new Error("The request status changed and cannot be withdrawn.");
     }
 
     const updated = hydrateRequestRecord(updateRes.data as Record<string, unknown>);
@@ -1499,7 +1525,7 @@ export const requestApprovedWithdrawal = createServerFn({ method: "POST" })
       if (ok) notified += 1;
     }
 
-    return { request: updated, notified };
+    return { request: updated, notified, alreadyRequested: false };
   });
 
 /** HR / Admin / Super Admin reviews an employee's pending withdrawal request (no self-approval). */

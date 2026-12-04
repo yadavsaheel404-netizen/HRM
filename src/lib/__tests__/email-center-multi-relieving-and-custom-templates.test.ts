@@ -48,7 +48,9 @@ function buildMinimalDocx(options?: {
     <w:p><w:r><w:t>Dear {{</w:t></w:r><w:r><w:t>employee_name</w:t></w:r><w:r><w:t>}},</w:t></w:r></w:p>
     <w:p><w:r><w:t>Employee ID: {{employee_id}} | Designation: {{designation}}</w:t></w:r></w:p>
     <w:p><w:t>Joining: {{joining_date}} | Last Working Day: {{last_working_date}} | Relieving: {{relieving_date}}</w:t></w:p>
-    <w:p><w:t>Type: {{work_type}} / {{employment_category}} | Org: {{company_name}} | Entity: {{legal_employer}} | Date: {{issue_date}}</w:t></w:p>
+    <w:p><w:t>Type: {{work_type}} / {{employment_category}} | Org: {{company_name}} | Entity: {{legal_employer}} | Date: {{issue_date}} / {{letter_date}}</w:t></w:p>
+    <w:p><w:t>Dept: {{department}} | Location: {{work_location}} | Manager: {{reporting_manager}} | Probation: {{probation_period}}</w:t></w:p>
+    <w:p><w:t>Stipend: {{stipend}} | CTC: {{salary_ctc}} | Intern Window: {{internship_start_date}} to {{internship_end_date}}</w:t></w:p>
     <w:p><w:t>Signatory: {{signatory_name}} ({{signatory_title}})</w:t></w:p>
     <w:tbl><w:tr><w:tc><w:p><w:t>Table Cell</w:t></w:p></w:tc></w:tr></w:tbl>
   </w:body>
@@ -347,8 +349,19 @@ describe("Part 2: Custom Email Templates — Preserves Standard 16, Validates & 
       expect(inspected.supportedPlaceholders).toContain(p);
     }
 
-    const recipient = makeRecipient();
-    const vars = buildRecipientPlaceholderVariables(recipient);
+    const recipient = makeRecipient({
+      workLocation: "AV HUB, Hyderabad",
+      reportingManagerName: "K. Spandana",
+      internshipStartDate: "2026-01-10",
+      internshipEndDate: "2026-07-10",
+    });
+    const vars = buildRecipientPlaceholderVariables(recipient, {
+      fieldOverrides: {
+        stipend: "₹15,000 per month",
+        salary_ctc: "₹6,00,000 per annum",
+        probation_period: "3 months",
+      },
+    });
     const personalized = personalizeDocxBuffer(rawDocx, vars);
     expect(personalized.missingPlaceholders).toEqual([]);
 

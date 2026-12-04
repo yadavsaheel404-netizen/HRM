@@ -30,6 +30,8 @@ import {
   buildApprovedLettersZip,
   buildPersonalizedAttachmentFilename,
   buildRecipientPlaceholderVariables,
+  classifyCustomTemplateDocumentHealth,
+  convertStaticDocxToPlaceholderTemplate,
   deduplicateRecipientDispatches,
   detectUnmappedBlankFieldsInDocx,
   evaluateCustomTemplateRecipientReadiness,
@@ -37,9 +39,11 @@ import {
   extractDocxPlaceholders,
   extractTemplatePlaceholdersFromStrings,
   inspectPdfTemplate,
+  isEmployeeSpecificLetterTemplate,
   isRelievingStyleCustomTemplate,
   personalizeDocxBuffer,
   personalizeFillablePdf,
+  redactConfidentialVariablesForLog,
   renderCustomEmailContent,
   resolveEmailCenterAccessPolicy,
   resolveRecipientEmailSelection,
@@ -97,6 +101,11 @@ function mapUnifiedToRecipientItem(
   rec: any,
   rc: UnifiedRelievingCaseSummary | undefined,
   canViewPersonalEmails: boolean,
+  profileExtra?: {
+    workLocation: string | null;
+    internshipStartDate: string | null;
+    internshipEndDate: string | null;
+  },
 ): EmailCenterRecipientItem {
   const workEmail = rec.organizationEmail ? String(rec.organizationEmail).trim() : null;
   const personalEmailRaw = rec.personalEmail ? String(rec.personalEmail).trim() : null;
@@ -123,6 +132,10 @@ function mapUnifiedToRecipientItem(
     lastWorkingDate: rc?.lastWorkingDay ?? rec.lastWorkingDate ?? null,
     relievingEffectiveDate: rc?.relievingEffectiveDate ?? rec.lastWorkingDate ?? null,
     legalEmployer: rc?.legalEmployer ?? rec.legalEmployer ?? null,
+    workLocation: profileExtra?.workLocation ?? null,
+    reportingManagerName: rec.reportingManagerName ?? null,
+    internshipStartDate: profileExtra?.internshipStartDate ?? null,
+    internshipEndDate: profileExtra?.internshipEndDate ?? null,
     workEmail,
     personalEmail: canViewPersonalEmails ? personalEmailRaw : null,
     workEmailAvailable: Boolean(workEmail),
@@ -140,7 +153,27 @@ async function loadRecipientPoolForActor(
   departments: string[];
   workTypes: string[];
 }> {
-  const dataset = await loadUnifiedEmployeeDataset(supabase);
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const [dataset, profRes] = await Promise.all([
+    loadUnifiedEmployeeDataset(supabase),
+    looseDb(supabaseAdmin)
+      .from("profiles")
+      .select("id, work_location, internship_start, internship_end"),
+  ]);
+  const profileExtraMap = new Map<
+    string,
+    { workLocation: string | null; internshipStartDate: string | null; internshipEndDate: string | null }
+  >();
+  if (!profRes.error) {
+    for (const p of (profRes.data ?? []) as any[]) {
+      profileExtraMap.set(p.id, {
+        workLocation: p.work_location ?? null,
+        internshipStartDate: p.internship_start ?? null,
+        internshipEndDate: p.internship_end ?? null,
+      });
+    }
+  }
+
   const deptSet = new Set<string>();
   const workTypeSet = new Set<string>();
   const rawPersonalEmailMap = new Map<string, string | null>();
@@ -150,7 +183,8 @@ async function loadRecipientPoolForActor(
     if (rec.departmentName) deptSet.add(rec.departmentName);
     if (rec.workType && rec.workType !== "unknown") workTypeSet.add(rec.workType);
     rawPersonalEmailMap.set(rec.id, rec.personalEmail ?? null);
-    return mapUnifiedToRecipientItem(rec, rc, access.canViewPersonalEmails);
+    const extra = rec.profileId ? profileExtraMap.get(rec.profileId) : undefined;
+    return mapUnifiedToRecipientItem(rec, rc, access.canViewPersonalEmails, extra);
   });
 
   return {
@@ -173,6 +207,25 @@ function mapCustomTemplateRow(
   });
   const defaultDocMode: CustomDocumentMode =
     !isRelieving && row.pdf_mode === "static" ? "static" : "personalized";
+  const fieldMappings = Array.isArray(row.field_mappings)
+    ? (row.field_mappings as DocxFieldMappingRule[])
+    : [];
+  const enabledMappingPlaceholders = fieldMappings
+    .filter((m) => m.enabled)
+    .map((m) => m.placeholder);
+  const documentPlaceholders: string[] = Array.isArray(row.document_placeholders)
+    ? row.document_placeholders
+    : row.attachment_format === "docx"
+      ? [...new Set(enabledMappingPlaceholders)]
+      : row.attachment_format === "pdf" &&
+          row.pdf_mode === "fillable" &&
+          Array.isArray(row.detected_placeholders)
+        ? row.detected_placeholders
+        : [];
+  const forbiddenSourceLiterals: string[] = Array.isArray(row.forbidden_source_literals)
+    ? row.forbidden_source_literals
+    : [];
+
   return {
     id: row.id,
     name: row.name,
@@ -191,11 +244,11 @@ function mapCustomTemplateRow(
     documentMode: (row.document_mode === "static" && !isRelieving
       ? "static"
       : row.document_mode || defaultDocMode) as CustomDocumentMode,
-    fieldMappings: Array.isArray(row.field_mappings)
-      ? (row.field_mappings as DocxFieldMappingRule[])
-      : [],
+    fieldMappings,
     requiresRelievingApproval: Boolean(row.requires_relieving_approval) || isRelieving,
     detectedPlaceholders: Array.isArray(row.detected_placeholders) ? row.detected_placeholders : [],
+    documentPlaceholders,
+    forbiddenSourceLiterals,
     recipientType: row.recipient_type ?? "all_records",
     defaultEmailMode: (row.default_email_mode ?? "personal") as RecipientEmailMode,
     senderDisplay: row.sender_display ?? OFFICIAL_SENDER_DISPLAY,
@@ -263,6 +316,8 @@ function mapBatchItemRow(row: any, canViewPersonalEmails: boolean): EmailDispatc
     providerMessageId: row.provider_message_id ?? null,
     smtpResponse: row.smtp_response ?? null,
     errorMessage: row.error_message ?? null,
+    templateVersion: row.template_version ?? null,
+    attachmentSha256: row.attachment_sha256 ?? null,
     sentAt: row.sent_at ?? null,
     createdAt: row.created_at,
   };
@@ -706,6 +761,10 @@ export const listCustomEmailTemplates = createServerFn({ method: "POST" })
             ? (v.field_mappings as DocxFieldMappingRule[])
             : [],
           detectedPlaceholders: Array.isArray(v.detected_placeholders) ? v.detected_placeholders : [],
+          documentPlaceholders: Array.isArray(v.document_placeholders) ? v.document_placeholders : [],
+          forbiddenSourceLiterals: Array.isArray(v.forbidden_source_literals)
+            ? v.forbidden_source_literals
+            : [],
           status: v.status,
           changedBy: v.changed_by ?? null,
           createdAt: v.created_at,
@@ -807,15 +866,24 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
       : (existing?.pdf_mode ?? null);
     let attachmentPlaceholders: string[] = data.clearAttachment
       ? []
-      : Array.isArray(existing?.detected_placeholders)
-        ? existing.detected_placeholders
-        : [];
+      : Array.isArray(existing?.document_placeholders)
+        ? existing.document_placeholders
+        : Array.isArray(existing?.field_mappings)
+          ? (existing.field_mappings as DocxFieldMappingRule[])
+              .filter((m) => m.enabled)
+              .map((m) => m.placeholder)
+          : [];
     let fieldMappings: DocxFieldMappingRule[] = data.clearAttachment
       ? []
       : data.fieldMappings ??
-        (Array.isArray(existing?.field_mappings)
-          ? (existing.field_mappings as DocxFieldMappingRule[])
-          : []);
+      (Array.isArray(existing?.field_mappings)
+        ? (existing.field_mappings as DocxFieldMappingRule[])
+        : []);
+    let forbiddenSourceLiterals: string[] = data.clearAttachment
+      ? []
+      : Array.isArray(existing?.forbidden_source_literals)
+        ? existing.forbidden_source_literals
+        : [];
     let pdfWarning: string | null = null;
     let isLikelyRelievingDoc = false;
 
@@ -872,12 +940,29 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
       attachmentMime = validation.normalizedMime;
       attachmentSizeBytes = bytes.byteLength;
       attachmentSha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+      forbiddenSourceLiterals = [];
+    } else if (attachmentFormat === "docx" && attachmentPath) {
+      // Keep documentPlaceholders synced with actual DOCX + currently enabled fieldMappings
+      const enabledMappingKeys = fieldMappings
+        .filter((m) => m.enabled)
+        .map((m) => m.placeholder);
+      const existingDocPh = Array.isArray(existing?.document_placeholders)
+        ? (existing.document_placeholders as string[])
+        : [];
+      attachmentPlaceholders = [...new Set([...existingDocPh, ...enabledMappingKeys])];
     }
 
     const isRelievingTemplate = isRelievingStyleCustomTemplate({
       templateName: data.name,
       attachmentFilename,
       purposeCategory: data.purposeCategory,
+      requiresRelievingApproval: Boolean(data.requiresRelievingApproval) || isLikelyRelievingDoc,
+    });
+    const isEmployeeSpecific = isEmployeeSpecificLetterTemplate({
+      templateName: data.name,
+      attachmentFilename,
+      purposeCategory: data.purposeCategory,
+      description: data.description,
       requiresRelievingApproval: Boolean(data.requiresRelievingApproval) || isLikelyRelievingDoc,
     });
 
@@ -890,8 +975,8 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
     const resolvedDocumentMode: CustomDocumentMode = isRelievingTemplate
       ? "personalized"
       : data.documentMode ??
-        (existing?.document_mode as CustomDocumentMode | undefined) ??
-        (pdfMode === "static" ? "static" : "personalized");
+      (existing?.document_mode as CustomDocumentMode | undefined) ??
+      (pdfMode === "static" ? "static" : "personalized");
 
     const bodyPlaceholders = extractTemplatePlaceholdersFromStrings([
       data.subjectTemplate,
@@ -901,10 +986,49 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
     const mappingPlaceholders = fieldMappings
       .filter((m) => m.enabled)
       .map((m) => m.placeholder);
+    const documentPlaceholders = [
+      ...new Set([...attachmentPlaceholders, ...mappingPlaceholders]),
+    ];
+    for (const m of fieldMappings) {
+      if (
+        m.enabled &&
+        m.placeholder === "employee_name" &&
+        m.sourceLiteral &&
+        m.sourceLiteral.trim().length >= 3
+      ) {
+        if (!forbiddenSourceLiterals.includes(m.sourceLiteral.trim())) {
+          forbiddenSourceLiterals.push(m.sourceLiteral.trim());
+        }
+      }
+    }
+
     const detectedPlaceholders = [
-      ...new Set([...bodyPlaceholders, ...attachmentPlaceholders, ...mappingPlaceholders]),
+      ...new Set([...bodyPlaceholders, ...documentPlaceholders]),
     ];
     const nextStatus = data.status ?? existing?.status ?? "draft";
+
+    if (nextStatus === "approved") {
+      if (isEmployeeSpecific && resolvedDocumentMode === "static") {
+        throw new Error(
+          "Employee-specific letters (offer, relieving, appointment, appraisal) cannot be approved in STATIC DOCUMENT mode.",
+        );
+      }
+      if (isEmployeeSpecific && attachmentFormat === "pdf" && pdfMode !== "fillable") {
+        throw new Error(
+          "Employee-specific letters cannot be approved with a static non-fillable PDF. Upload a placeholder Word (.docx) template or fillable PDF.",
+        );
+      }
+      if (
+        attachmentFormat === "docx" &&
+        resolvedDocumentMode === "personalized" &&
+        documentPlaceholders.length === 0
+      ) {
+        throw new Error(
+          "Cannot approve a personalized Word template with zero document placeholders or field mappings. Use Review Document Fields to map and convert fields first.",
+        );
+      }
+    }
+
     const nowIso = new Date().toISOString();
 
     const rowPayload: Record<string, unknown> = {
@@ -926,6 +1050,8 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
       field_mappings: fieldMappings,
       requires_relieving_approval: isRelievingTemplate,
       detected_placeholders: detectedPlaceholders,
+      document_placeholders: documentPlaceholders,
+      forbidden_source_literals: forbiddenSourceLiterals,
       recipient_type: data.recipientType ?? existing?.recipient_type ?? "all_records",
       default_email_mode: data.defaultEmailMode ?? existing?.default_email_mode ?? "personal",
       sender_display: OFFICIAL_SENDER_DISPLAY,
@@ -945,21 +1071,36 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
       .select("*")
       .single();
 
-    // Graceful fallback if new mapping columns haven't been migrated on DB yet
+    // Graceful fallback if newer columns haven't been migrated on DB yet
     if (saveErr && isMissingSchemaResourceError(saveErr)) {
       const {
-        document_mode: _dm,
-        field_mappings: _fm,
-        requires_relieving_approval: _rra,
-        ...legacyPayload
+        document_placeholders: _dp,
+        forbidden_source_literals: _fsl,
+        ...withoutPiiCols
       } = rowPayload;
-      const retry = await db
+      const retry1 = await db
         .from("custom_email_templates")
-        .upsert(legacyPayload, { onConflict: "id" })
+        .upsert(withoutPiiCols, { onConflict: "id" })
         .select("*")
         .single();
-      saved = retry.data;
-      saveErr = retry.error;
+      saved = retry1.data;
+      saveErr = retry1.error;
+
+      if (saveErr && isMissingSchemaResourceError(saveErr)) {
+        const {
+          document_mode: _dm,
+          field_mappings: _fm,
+          requires_relieving_approval: _rra,
+          ...legacyPayload
+        } = withoutPiiCols;
+        const retry2 = await db
+          .from("custom_email_templates")
+          .upsert(legacyPayload, { onConflict: "id" })
+          .select("*")
+          .single();
+        saved = retry2.data;
+        saveErr = retry2.error;
+      }
     }
 
     if (saveErr) rethrowDbError("Saving custom email template failed", saveErr);
@@ -978,14 +1119,24 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
       document_mode: resolvedDocumentMode,
       field_mappings: fieldMappings,
       detected_placeholders: rowPayload["detected_placeholders"],
+      document_placeholders: documentPlaceholders,
+      forbidden_source_literals: forbiddenSourceLiterals,
       status: rowPayload["status"],
       changed_by: context.userId,
     };
 
     const verRes = await db.from("custom_email_template_versions").insert(versionPayload);
     if (verRes.error && isMissingSchemaResourceError(verRes.error)) {
-      const { document_mode: _dm, field_mappings: _fm, ...legacyVer } = versionPayload;
-      await db.from("custom_email_template_versions").insert(legacyVer);
+      const {
+        document_placeholders: _dp,
+        forbidden_source_literals: _fsl,
+        ...verWithoutPii
+      } = versionPayload;
+      const verRetry = await db.from("custom_email_template_versions").insert(verWithoutPii);
+      if (verRetry.error && isMissingSchemaResourceError(verRetry.error)) {
+        const { document_mode: _dm, field_mappings: _fm, ...legacyVer } = verWithoutPii;
+        await db.from("custom_email_template_versions").insert(legacyVer);
+      }
     }
 
     await writeAudit(context.supabase, {
@@ -1001,6 +1152,7 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
         documentMode: resolvedDocumentMode,
         pdfMode,
         detectedPlaceholders,
+        documentPlaceholders,
         mappedFieldsCount: fieldMappings.filter((m) => m.enabled).length,
       },
     });
@@ -1010,6 +1162,8 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
         ...mapCustomTemplateRow(saved, true),
         documentMode: resolvedDocumentMode,
         fieldMappings,
+        documentPlaceholders,
+        forbiddenSourceLiterals,
         requiresRelievingApproval: isRelievingTemplate,
       },
       pdfWarning,
@@ -1018,8 +1172,51 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
   });
 
 /**
- * 5b. Inspects an already-uploaded DOCX/PDF attachment from private storage to detect blank fields
- * and suggest controlled placeholder mappings (e.g., for TEMPLATE_RELIEVING_LETTER.docx).
+ * 5a. Archives an unsafe or outdated custom template cleanly without deleting version or dispatch audit history.
+ */
+export const archiveCustomEmailTemplate = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { templateId: string; reason?: string }) => {
+    if (!input?.templateId) throw new Error("Custom template ID is required.");
+    return input;
+  })
+  .handler(async ({ data, context }) => {
+    const actor = await loadActor(context.supabase, context.userId);
+    const access = resolveEmailCenterAccessPolicy(actor.roles, actor.permissions);
+    if (!access.canManageCustomTemplates) {
+      throw new Error("Forbidden: Only HR or Super Admin can archive custom email templates.");
+    }
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const db = looseDb(supabaseAdmin);
+    const { data: updated, error } = await db
+      .from("custom_email_templates")
+      .update({
+        status: "archived",
+        updated_by: context.userId,
+      })
+      .eq("id", data.templateId)
+      .select("*")
+      .single();
+
+    if (error) rethrowDbError("Archiving custom template failed", error);
+
+    await writeAudit(context.supabase, {
+      actorId: context.userId,
+      action: "custom_email_template.archived",
+      entityType: "custom_email_template",
+      entityId: data.templateId,
+      detail: {
+        reason: (data.reason ?? "Archived pending personalized template conversion").trim(),
+      },
+    });
+
+    return { template: mapCustomTemplateRow(updated, true) };
+  });
+
+/**
+ * 5b. Inspects an already-uploaded DOCX/PDF attachment from private storage to detect blank fields,
+ * hardcoded static PII/offer values, and suggest controlled placeholder mappings.
  */
 export const inspectStoredCustomTemplate = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -1045,9 +1242,18 @@ export const inspectStoredCustomTemplate = createServerFn({ method: "POST" })
 
     if (tplErr) rethrowDbError("Loading custom template failed", tplErr);
     if (!tplRow) throw new Error("Custom email template not found.");
+    const template = mapCustomTemplateRow(tplRow, true);
+    const emailPlaceholders = extractTemplatePlaceholdersFromStrings([
+      template.subjectTemplate,
+      template.bodyHtmlTemplate,
+      template.bodyTextTemplate ?? "",
+    ]);
+
     if (!tplRow.attachment_path) {
       return {
         detectedPlaceholders: [] as string[],
+        documentPlaceholders: [] as string[],
+        emailPlaceholders,
         suggestedMappings: [] as DocxFieldMappingRule[],
         hasUnmappedBlanks: false,
         isLikelyRelievingTemplate: isRelievingStyleCustomTemplate({
@@ -1055,7 +1261,13 @@ export const inspectStoredCustomTemplate = createServerFn({ method: "POST" })
           purposeCategory: tplRow.purpose_category,
         }),
         blankLabels: [] as string[],
+        detectedHardcodedCandidates: [],
+        hasLikelyHardcodedPii: false,
+        hasImages: false,
+        hasTables: false,
+        hasHeaderOrFooter: false,
         previewParagraphs: [] as string[],
+        documentHealth: classifyCustomTemplateDocumentHealth(template),
       };
     }
 
@@ -1074,24 +1286,39 @@ export const inspectStoredCustomTemplate = createServerFn({ method: "POST" })
       const docInfo = extractDocxPlaceholders(rawBytes, existingMappings);
       const suggestedMappings =
         existingMappings.length > 0 ? existingMappings : docInfo.blankDetection.suggestedMappings;
+      const docPlaceholders = [
+        ...new Set([
+          ...docInfo.detectedPlaceholders,
+          ...suggestedMappings.filter((m) => m.enabled).map((m) => m.placeholder),
+        ]),
+      ];
       return {
-        detectedPlaceholders: [
-          ...new Set([
-            ...docInfo.detectedPlaceholders,
-            ...suggestedMappings.filter((m) => m.enabled).map((m) => m.placeholder),
-          ]),
-        ],
+        detectedPlaceholders: docPlaceholders,
+        documentPlaceholders: docPlaceholders,
+        emailPlaceholders,
         suggestedMappings,
         hasUnmappedBlanks: docInfo.blankDetection.hasUnmappedBlanks,
         isLikelyRelievingTemplate: docInfo.blankDetection.isLikelyRelievingTemplate,
         blankLabels: docInfo.blankDetection.blankLabels,
+        detectedHardcodedCandidates: docInfo.hardcodedDetection.candidates,
+        hasLikelyHardcodedPii: docInfo.hardcodedDetection.hasLikelyHardcodedPii,
+        hasImages: docInfo.hasImages,
+        hasTables: docInfo.hasTables,
+        hasHeaderOrFooter: docInfo.hasHeaderOrFooter,
         previewParagraphs: docInfo.previewParagraphs,
+        documentHealth: classifyCustomTemplateDocumentHealth({
+          ...template,
+          documentPlaceholders: docPlaceholders,
+          fieldMappings: suggestedMappings,
+        }),
       };
     }
 
     const pdfInfo = await inspectPdfTemplate(rawBytes);
     return {
       detectedPlaceholders: pdfInfo.detectedPlaceholders,
+      documentPlaceholders: pdfInfo.detectedPlaceholders,
+      emailPlaceholders,
       suggestedMappings: [] as DocxFieldMappingRule[],
       hasUnmappedBlanks: false,
       isLikelyRelievingTemplate: isRelievingStyleCustomTemplate({
@@ -1100,7 +1327,180 @@ export const inspectStoredCustomTemplate = createServerFn({ method: "POST" })
         purposeCategory: tplRow.purpose_category,
       }),
       blankLabels: [] as string[],
+      detectedHardcodedCandidates: [],
+      hasLikelyHardcodedPii: false,
+      hasImages: false,
+      hasTables: false,
+      hasHeaderOrFooter: false,
       previewParagraphs: [] as string[],
+      documentHealth: classifyCustomTemplateDocumentHealth({
+        ...template,
+        documentPlaceholders: pdfInfo.detectedPlaceholders,
+      }),
+    };
+  });
+
+/**
+ * 5c. Controlled static-to-template conversion:
+ * Takes HR-verified literal/blank field mappings for an uploaded static DOCX and generates
+ * a clean placeholder `.docx` (next version, e.g. v2) in private storage while preserving v1
+ * completely unchanged for audit history.
+ */
+export const convertStoredCustomDocxTemplate = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { templateId: string; mappings: DocxFieldMappingRule[] }) => {
+    if (!input?.templateId) throw new Error("Custom template ID is required.");
+    if (!Array.isArray(input?.mappings) || input.mappings.filter((m) => m.enabled).length === 0) {
+      throw new Error("Enable at least one explicit field mapping before converting the template.");
+    }
+    return input;
+  })
+  .handler(async ({ data, context }) => {
+    const actor = await loadActor(context.supabase, context.userId);
+    const access = resolveEmailCenterAccessPolicy(actor.roles, actor.permissions);
+    if (!access.canManageCustomTemplates) {
+      throw new Error("Forbidden: Only HR or Super Admin can convert custom templates.");
+    }
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const db = looseDb(supabaseAdmin);
+
+    const { data: tplRow, error: tplErr } = await db
+      .from("custom_email_templates")
+      .select("*")
+      .eq("id", data.templateId)
+      .maybeSingle();
+    if (tplErr) rethrowDbError("Loading custom template failed", tplErr);
+    if (!tplRow) throw new Error("Custom email template not found.");
+    if (tplRow.attachment_format !== "docx" || !tplRow.attachment_path) {
+      throw new Error("Only stored Word (.docx) attachments can be converted into placeholder templates.");
+    }
+
+    const dl = await supabaseAdmin.storage
+      .from(CUSTOM_TEMPLATES_BUCKET)
+      .download(tplRow.attachment_path);
+    if (dl.error || !dl.data) {
+      throw new Error(`Could not download stored DOCX: ${dl.error?.message ?? "Missing object"}`);
+    }
+
+    const rawBytes = new Uint8Array(await dl.data.arrayBuffer());
+    const converted = convertStaticDocxToPlaceholderTemplate(rawBytes, data.mappings);
+    const nextVersion = Number(tplRow.version ?? 1) + 1;
+    const safeFileName = tplRow.attachment_filename || "converted_template.docx";
+    const nextStoragePath = `${tplRow.id}/v${nextVersion}/${safeFileName}`;
+
+    const uploadRes = await supabaseAdmin.storage
+      .from(CUSTOM_TEMPLATES_BUCKET)
+      .upload(nextStoragePath, converted.buffer, {
+        contentType:
+          tplRow.attachment_mime ||
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        upsert: true,
+      });
+    if (uploadRes.error) {
+      throw new Error(`Saving converted v${nextVersion} DOCX failed: ${uploadRes.error.message}`);
+    }
+
+    const nextSha256 = crypto.createHash("sha256").update(converted.buffer).digest("hex");
+    const emailPlaceholders = extractTemplatePlaceholdersFromStrings([
+      tplRow.subject_template,
+      tplRow.body_html_template,
+      tplRow.body_text_template ?? "",
+    ]);
+    const documentPlaceholders = converted.insertedPlaceholders;
+    const detectedPlaceholders = [...new Set([...emailPlaceholders, ...documentPlaceholders])];
+    const mergedForbidden = [
+      ...new Set([
+        ...(Array.isArray(tplRow.forbidden_source_literals) ? tplRow.forbidden_source_literals : []),
+        ...converted.forbiddenSourceLiterals,
+      ]),
+    ];
+
+    const updatePayload: Record<string, unknown> = {
+      attachment_path: nextStoragePath,
+      attachment_size_bytes: converted.buffer.byteLength,
+      attachment_sha256: nextSha256,
+      document_mode: "personalized",
+      field_mappings: [],
+      detected_placeholders: detectedPlaceholders,
+      document_placeholders: documentPlaceholders,
+      forbidden_source_literals: mergedForbidden,
+      status: "draft",
+      version: nextVersion,
+      updated_by: context.userId,
+    };
+
+    let { data: saved, error: upErr } = await db
+      .from("custom_email_templates")
+      .update(updatePayload)
+      .eq("id", tplRow.id)
+      .select("*")
+      .single();
+
+    if (upErr && isMissingSchemaResourceError(upErr)) {
+      const {
+        document_placeholders: _dp,
+        forbidden_source_literals: _fsl,
+        ...fallbackPayload
+      } = updatePayload;
+      const retry = await db
+        .from("custom_email_templates")
+        .update(fallbackPayload)
+        .eq("id", tplRow.id)
+        .select("*")
+        .single();
+      saved = retry.data;
+      upErr = retry.error;
+    }
+    if (upErr) rethrowDbError("Updating converted custom template failed", upErr);
+
+    const verPayload: Record<string, unknown> = {
+      template_id: tplRow.id,
+      version: nextVersion,
+      name: tplRow.name,
+      subject_template: tplRow.subject_template,
+      body_html_template: tplRow.body_html_template,
+      body_text_template: tplRow.body_text_template,
+      attachment_path: nextStoragePath,
+      attachment_filename: safeFileName,
+      attachment_format: "docx",
+      attachment_sha256: nextSha256,
+      document_mode: "personalized",
+      field_mappings: [],
+      detected_placeholders: detectedPlaceholders,
+      document_placeholders: documentPlaceholders,
+      forbidden_source_literals: mergedForbidden,
+      status: "draft",
+      changed_by: context.userId,
+    };
+    const verRes = await db.from("custom_email_template_versions").insert(verPayload);
+    if (verRes.error && isMissingSchemaResourceError(verRes.error)) {
+      const { document_placeholders: _dp, forbidden_source_literals: _fsl, ...verFallback } = verPayload;
+      await db.from("custom_email_template_versions").insert(verFallback);
+    }
+
+    await writeAudit(context.supabase, {
+      actorId: context.userId,
+      action: "custom_email_template.converted_to_placeholders",
+      entityType: "custom_email_template",
+      entityId: tplRow.id,
+      detail: {
+        previousVersion: Number(tplRow.version ?? 1),
+        nextVersion,
+        insertedPlaceholders: documentPlaceholders,
+        forbiddenSourceLiteralCount: mergedForbidden.length,
+      },
+    });
+
+    return {
+      template: {
+        ...mapCustomTemplateRow(saved, true),
+        documentPlaceholders,
+        forbiddenSourceLiterals: mergedForbidden,
+      },
+      insertedPlaceholders: documentPlaceholders,
+      forbiddenSourceLiterals: mergedForbidden,
+      previewParagraphs: converted.previewParagraphs,
     };
   });
 
@@ -1116,6 +1516,7 @@ export const previewCustomEmailTemplate = createServerFn({ method: "POST" })
       sampleRecipientRecordId?: string | null | undefined;
       overrideFieldMappings?: DocxFieldMappingRule[] | undefined;
       overrideDocumentMode?: CustomDocumentMode | undefined;
+      fieldOverrides?: Record<string, string | null | undefined> | undefined;
     }) => {
       if (!input?.templateId) throw new Error("Custom template ID is required.");
       return input;
@@ -1167,6 +1568,15 @@ export const previewCustomEmailTemplate = createServerFn({ method: "POST" })
       signatory_name: "K. Spandana",
       signatory_title: "HR - Director",
       issue_date: formatLetterDate(new Date().toISOString().slice(0, 10)),
+      letter_date: formatLetterDate(new Date().toISOString().slice(0, 10)),
+      department: "Engineering",
+      work_location: "AV HUB, Hyderabad",
+      reporting_manager: "",
+      stipend: "",
+      salary_ctc: "",
+      internship_start_date: "",
+      internship_end_date: "",
+      probation_period: "",
     };
 
     if (access.canAccessPrivateTemplateFiles && data.sampleRecipientRecordId) {
@@ -1174,7 +1584,15 @@ export const previewCustomEmailTemplate = createServerFn({ method: "POST" })
       const match = pool.find((r) => r.recordId === data.sampleRecipientRecordId);
       if (match) {
         matchedRecipient = match;
-        variables = buildRecipientPlaceholderVariables(match, { isRelievingTemplate });
+        variables = buildRecipientPlaceholderVariables(match, {
+          isRelievingTemplate,
+          fieldOverrides: data.fieldOverrides,
+        });
+      }
+    } else if (data.fieldOverrides) {
+      for (const [k, v] of Object.entries(data.fieldOverrides)) {
+        const clean = String(v ?? "").trim();
+        if (clean) variables[k] = clean;
       }
     }
 
@@ -1188,11 +1606,24 @@ export const previewCustomEmailTemplate = createServerFn({ method: "POST" })
     const missingSet = new Set<string>(renderedEmail.missingPlaceholders);
     let unresolvedPlaceholders: string[] = [];
     let remainingBlankFields: string[] = [];
+    let replacedPlaceholders: string[] = [];
+    let replacedValues: Record<string, string> = {};
+    let noReplacementsApplied = false;
+    let leakedLiterals: string[] = [];
+    let missingExpectedRecipientName = false;
     let docxParagraphs: string[] = [];
     let personalizedAttachmentBase64: string | null = null;
+    let attachmentSha256: string | null = null;
     let pdfWarning: string | null = null;
     let effectiveMappings = data.overrideFieldMappings ?? template.fieldMappings;
+    let documentPlaceholders: string[] = [...(template.documentPlaceholders ?? [])];
     let isVerifiedClean = true;
+
+    const emailPlaceholders = extractTemplatePlaceholdersFromStrings([
+      template.subjectTemplate,
+      template.bodyHtmlTemplate,
+      template.bodyTextTemplate ?? "",
+    ]);
 
     if (access.canAccessPrivateTemplateFiles && tplRow.attachment_path) {
       const dl = await supabaseAdmin.storage
@@ -1210,31 +1641,69 @@ export const previewCustomEmailTemplate = createServerFn({ method: "POST" })
           ) {
             effectiveMappings = docInspect.blankDetection.suggestedMappings;
           }
+          documentPlaceholders = [
+            ...new Set([
+              ...docInspect.detectedPlaceholders,
+              ...effectiveMappings.filter((m) => m.enabled).map((m) => m.placeholder),
+            ]),
+          ];
 
           if (template.documentMode === "static" && !isRelievingTemplate) {
             docxParagraphs = docInspect.previewParagraphs;
             personalizedAttachmentBase64 = Buffer.from(rawBytes).toString("base64");
+            attachmentSha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+            isVerifiedClean = !isEmployeeSpecificLetterTemplate({
+              templateName: template.name,
+              attachmentFilename: template.attachmentFilename,
+              purposeCategory: template.purposeCategory,
+              description: template.description,
+              requiresRelievingApproval: template.requiresRelievingApproval,
+            });
           } else {
             const personalized = personalizeDocxBuffer(rawBytes, variables, {
               fieldMappings: effectiveMappings,
+              requirePersonalization: true,
+              forbiddenSourceLiterals: template.forbiddenSourceLiterals,
+              expectedEmployeeName: matchedRecipient?.fullName ?? variables["employee_name"],
             });
             for (const m of personalized.missingPlaceholders) missingSet.add(m);
             unresolvedPlaceholders = personalized.unresolvedPlaceholders;
             remainingBlankFields = personalized.remainingBlankFields;
-            isVerifiedClean = personalized.isVerifiedClean;
+            replacedPlaceholders = personalized.replacedPlaceholders;
+            replacedValues = personalized.replacedValues;
+            noReplacementsApplied = personalized.noReplacementsApplied;
+            leakedLiterals = personalized.leakedLiterals;
+            missingExpectedRecipientName = personalized.missingExpectedRecipientName;
+            isVerifiedClean = personalized.isVerifiedClean && documentPlaceholders.length > 0;
             docxParagraphs = personalized.previewParagraphs;
             personalizedAttachmentBase64 = Buffer.from(personalized.buffer).toString("base64");
+            attachmentSha256 = crypto.createHash("sha256").update(personalized.buffer).digest("hex");
           }
         } else if (template.attachmentFormat === "pdf") {
           const info = await inspectPdfTemplate(rawBytes);
           pdfWarning = info.warning;
+          documentPlaceholders = info.detectedPlaceholders;
           if (info.mode === "fillable") {
             const filled = await personalizeFillablePdf(rawBytes, variables);
             for (const m of filled.missingPlaceholders) missingSet.add(m);
-            isVerifiedClean = filled.missingPlaceholders.length === 0;
+            replacedPlaceholders = filled.filledFields;
+            noReplacementsApplied = filled.filledFields.length === 0;
+            for (const f of filled.filledFields) {
+              replacedValues[f] = variables[f] ?? "";
+            }
+            isVerifiedClean = filled.missingPlaceholders.length === 0 && filled.filledFields.length > 0;
             personalizedAttachmentBase64 = Buffer.from(filled.buffer).toString("base64");
+            attachmentSha256 = crypto.createHash("sha256").update(filled.buffer).digest("hex");
           } else {
             personalizedAttachmentBase64 = Buffer.from(rawBytes).toString("base64");
+            attachmentSha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+            isVerifiedClean = !isEmployeeSpecificLetterTemplate({
+              templateName: template.name,
+              attachmentFilename: template.attachmentFilename,
+              purposeCategory: template.purposeCategory,
+              description: template.description,
+              requiresRelievingApproval: template.requiresRelievingApproval,
+            });
           }
         }
       }
@@ -1243,50 +1712,51 @@ export const previewCustomEmailTemplate = createServerFn({ method: "POST" })
     const resolvedAttachmentFilename =
       template.attachmentFormat !== "none"
         ? buildPersonalizedAttachmentFilename({
-            employeeFullName: matchedRecipient?.fullName ?? variables["employee_name"] ?? "Employee",
-            templateDisplayName: template.name,
-            format: template.attachmentFormat,
-            documentMode: isRelievingTemplate ? "personalized" : template.documentMode,
-            staticOriginalFilename: template.attachmentFilename,
-          })
+          employeeFullName: matchedRecipient?.fullName ?? variables["employee_name"] ?? "Employee",
+          templateDisplayName: template.name,
+          format: template.attachmentFormat,
+          documentMode: isRelievingTemplate ? "personalized" : template.documentMode,
+          staticOriginalFilename: template.attachmentFilename,
+        })
         : null;
 
     const validation = matchedRecipient
       ? evaluateCustomTemplateRecipientReadiness({
-          template: {
-            ...template,
-            fieldMappings: effectiveMappings,
-          },
-          recipient: matchedRecipient,
-          defaultEmailMode: template.defaultEmailMode,
-          attachmentPlaceholders: [
-            ...new Set([
-              ...template.detectedPlaceholders,
-              ...effectiveMappings.filter((m) => m.enabled).map((m) => m.placeholder),
-            ]),
-          ],
-          attachmentHasUnmappedBlanks: remainingBlankFields.length > 0 && effectiveMappings.length === 0,
-        })
+        template: {
+          ...template,
+          fieldMappings: effectiveMappings,
+          documentPlaceholders,
+        },
+        recipient: matchedRecipient,
+        defaultEmailMode: template.defaultEmailMode,
+        documentPlaceholders,
+        attachmentHasUnmappedBlanks: remainingBlankFields.length > 0 && effectiveMappings.length === 0,
+        fieldOverrides: data.fieldOverrides,
+      })
       : null;
 
     return {
       template: {
         ...template,
         fieldMappings: effectiveMappings,
+        documentPlaceholders,
       },
       subject: renderedEmail.subject,
       bodyHtml: renderedEmail.bodyHtml,
       bodyText: renderedEmail.bodyText,
-      detectedPlaceholders: [
-        ...new Set([
-          ...template.detectedPlaceholders,
-          ...effectiveMappings.filter((m) => m.enabled).map((m) => m.placeholder),
-        ]),
-      ],
+      emailPlaceholders,
+      documentPlaceholders,
+      detectedPlaceholders: [...new Set([...emailPlaceholders, ...documentPlaceholders])],
+      replacedPlaceholders,
+      replacedValues,
+      noReplacementsApplied,
+      leakedLiterals,
+      missingExpectedRecipientName,
       missingPlaceholders: [...missingSet],
       unresolvedPlaceholders,
       remainingBlankFields,
-      isVerifiedClean: isVerifiedClean && missingSet.size === 0,
+      isVerifiedClean: isVerifiedClean && missingSet.size === 0 && leakedLiterals.length === 0,
+      attachmentSha256,
       resolvedAttachmentFilename,
       resolvedVariables: variables,
       validation,
@@ -1295,6 +1765,11 @@ export const previewCustomEmailTemplate = createServerFn({ method: "POST" })
       docxParagraphs,
       personalizedAttachmentBase64,
       suggestedMappings: effectiveMappings,
+      documentHealth: classifyCustomTemplateDocumentHealth({
+        ...template,
+        fieldMappings: effectiveMappings,
+        documentPlaceholders,
+      }),
     };
   });
 
@@ -1312,6 +1787,7 @@ export const createBulkDispatchBatch = createServerFn({ method: "POST" })
       recipientRecordIds: string[];
       defaultEmailMode: RecipientEmailMode;
       perRecipientEmailOverrides?: Record<string, RecipientEmailMode>;
+      perRecipientFieldOverrides?: Record<string, Record<string, string>>;
       confirmApproved: boolean;
     }) => {
       if (!input?.confirmApproved) {
@@ -1368,7 +1844,7 @@ export const createBulkDispatchBatch = createServerFn({ method: "POST" })
     let templateSlug: string | null =
       data.dispatchKind === "relieving_bulk" ? "employee_relieving_letter" : null;
     let customTemplate: CustomEmailTemplateRecord | null = null;
-    let attachmentPlaceholders: string[] = [];
+    let documentPlaceholders: string[] = [];
     let attachmentHasUnmappedBlanks = false;
 
     if (data.dispatchKind === "custom_template_bulk") {
@@ -1390,7 +1866,6 @@ export const createBulkDispatchBatch = createServerFn({ method: "POST" })
       customTemplate = mapCustomTemplateRow(tplRow, true);
       templateName = customTemplate.name;
 
-      // Inspect stored DOCX if needed so pre-mapped or unmapped blanks are strictly enforced
       if (customTemplate.attachmentFormat === "docx" && tplRow.attachment_path) {
         const dl = await supabaseAdmin.storage
           .from(CUSTOM_TEMPLATES_BUCKET)
@@ -1414,23 +1889,18 @@ export const createBulkDispatchBatch = createServerFn({ method: "POST" })
         const enabledMapped = customTemplate.fieldMappings
           .filter((m) => m.enabled)
           .map((m) => m.placeholder);
-        attachmentPlaceholders = [...new Set([...docInfo.detectedPlaceholders, ...enabledMapped])];
+        documentPlaceholders = [...new Set([...docInfo.detectedPlaceholders, ...enabledMapped])];
+        customTemplate.documentPlaceholders = documentPlaceholders;
         attachmentHasUnmappedBlanks =
           docInfo.blankDetection.hasUnmappedBlanks && enabledMapped.length === 0;
-      } else {
-        attachmentPlaceholders = customTemplate.detectedPlaceholders;
+      } else if (customTemplate.attachmentFormat === "pdf") {
+        documentPlaceholders =
+          customTemplate.pdfMode === "fillable" ? (customTemplate.documentPlaceholders ?? []) : [];
       }
 
-      const isRelievingCustom = isRelievingStyleCustomTemplate({
-        templateName: customTemplate.name,
-        attachmentFilename: customTemplate.attachmentFilename,
-        purposeCategory: customTemplate.purposeCategory,
-        requiresRelievingApproval: customTemplate.requiresRelievingApproval,
-      });
-      if (isRelievingCustom && customTemplate.documentMode === "static") {
-        throw new Error(
-          "Relieving / Experience templates cannot be dispatched in STATIC DOCUMENT mode. Switch to PERSONALIZED DOCUMENT mode.",
-        );
+      const health = classifyCustomTemplateDocumentHealth(customTemplate);
+      if (health.status === "blocked" || health.status === "requires_field_mapping") {
+        throw new Error(health.reason ?? "This template is blocked from dispatch pending field mapping.");
       }
       if (attachmentHasUnmappedBlanks) {
         throw new Error(
@@ -1535,8 +2005,9 @@ export const createBulkDispatchBatch = createServerFn({ method: "POST" })
           recipient,
           defaultEmailMode: data.defaultEmailMode,
           overrideMode,
-          attachmentPlaceholders,
+          documentPlaceholders,
           attachmentHasUnmappedBlanks,
+          fieldOverrides: data.perRecipientFieldOverrides?.[recordId],
         });
 
         if (!evalRes.ready || !evalRes.emailResolution.resolvedEmail) {
@@ -1746,6 +2217,25 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
       };
     }
 
+    // Atomically claim items as 'sending' to prevent concurrent duplicate chunk execution
+    const claimedIds = items.map((it) => it.id as string);
+    const { data: claimedRows, error: claimErr } = await db
+      .from("email_dispatch_items")
+      .update({ status: "sending" })
+      .in("id", claimedIds)
+      .eq("status", "queued")
+      .select("*");
+    if (claimErr) rethrowDbError("Locking dispatch chunk items failed", claimErr);
+    const activeItems = (claimedRows ?? []) as any[];
+    if (activeItems.length === 0) {
+      const updatedBatch = await recalculateBatchCounts(db, batchRow.id);
+      return {
+        batch: updatedBatch,
+        processedInChunk: 0,
+        remainingQueued: updatedBatch.queuedCount,
+      };
+    }
+
     let customTemplateRow: any = null;
     let customAttachmentBytes: Uint8Array | null = null;
     if (batchRow.dispatch_kind === "custom_template_bulk" && batchRow.custom_template_id) {
@@ -1766,6 +2256,24 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
       }
     }
 
+    // Load all recipient names and previously persisted attachment hashes in this batch
+    // so cross-recipient leakage and identical-hash personalized attachments are halted cleanly.
+    const { data: allBatchItems } = await db
+      .from("email_dispatch_items")
+      .select("id, recipient_record_id, recipient_name, attachment_sha256, status")
+      .eq("batch_id", batchRow.id);
+    const existingBatchHashes = new Map<string, string>();
+    const allBatchRecipientNames = new Set<string>();
+    for (const bi of (allBatchItems ?? []) as any[]) {
+      if (bi.recipient_name) allBatchRecipientNames.add(String(bi.recipient_name));
+      if (
+        bi.attachment_sha256 &&
+        (bi.status === "accepted_by_smtp" || bi.status === "delivered")
+      ) {
+        existingBatchHashes.set(String(bi.attachment_sha256), String(bi.recipient_record_id));
+      }
+    }
+
     const portalUrl = resolveEmailPortalUrl();
     const relievingCoverDef = DEFAULT_EMAIL_TEMPLATES.find(
       (t) => t.slug === "employee_relieving_letter",
@@ -1773,7 +2281,7 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
     const transport = createHostingerSmtpTransport();
 
     // Load relieving cases for items in this chunk when relieving_bulk
-    const relievingCaseIds = items
+    const relievingCaseIds = activeItems
       .map((it) => it.relieving_case_id)
       .filter((v): v is string => Boolean(v));
     const rcMap = new Map<string, any>();
@@ -1787,23 +2295,42 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
       }
     }
 
-    let processedCount = 0;
+    interface PreparedChunkSend {
+      item: any;
+      vars: Record<string, string>;
+      subject: string;
+      bodyHtml: string;
+      bodyText: string;
+      attachments: {
+        filename: string;
+        content: Buffer;
+        contentType: string;
+        contentDisposition?: "attachment" | "inline";
+      }[];
+      attachmentSha256: string | null;
+      isPersonalizedDoc: boolean;
+      errorMessage: string | null;
+    }
 
-    for (let idx = 0; idx < items.length; idx++) {
-      const item = items[idx]!;
+    // Phase A: Generate & validate EVERY item in memory BEFORE sending any email in the chunk
+    const preparedList: PreparedChunkSend[] = [];
+    const chunkPersonalizedHashes = new Map<string, PreparedChunkSend[]>();
+
+    for (const item of activeItems) {
       const vars = (item.resolved_variables ?? {}) as Record<string, string>;
+      const prep: PreparedChunkSend = {
+        item,
+        vars,
+        subject: item.resolved_subject,
+        bodyHtml: "",
+        bodyText: "",
+        attachments: [],
+        attachmentSha256: null,
+        isPersonalizedDoc: false,
+        errorMessage: null,
+      };
 
       try {
-        let subject = item.resolved_subject;
-        let bodyHtml = "";
-        let bodyText = "";
-        const attachments: {
-          filename: string;
-          content: Buffer;
-          contentType: string;
-          contentDisposition?: "attachment" | "inline";
-        }[] = [];
-
         if (batchRow.dispatch_kind === "relieving_bulk") {
           const rc = item.relieving_case_id ? rcMap.get(item.relieving_case_id) : null;
           if (!rc || (rc.status !== "approved" && rc.status !== "relieved")) {
@@ -1812,7 +2339,8 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
           const pdfBytes = await generateRelievingLetterPdf({
             employeeName: item.recipient_name,
             designation: rc.designation || vars["designation"] || "Associate",
-            legalEmployer: rc.legal_employer || vars["legal_employer"] || "Learning Paths Technologies LLP",
+            legalEmployer:
+              rc.legal_employer || vars["legal_employer"] || "Learning Paths Technologies LLP",
             joiningDate: rc.joining_date || "",
             lastWorkingDay: rc.last_working_day || "",
             relievingEffectiveDate: rc.relieving_effective_date || rc.last_working_day || "",
@@ -1830,7 +2358,9 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
             isDraft: false,
             includeSignature: true,
           });
-          attachments.push({
+          prep.attachmentSha256 = crypto.createHash("sha256").update(pdfBytes).digest("hex");
+          prep.isPersonalizedDoc = true;
+          prep.attachments.push({
             filename: item.attachment_name || "Experience_Letter.pdf",
             content: Buffer.from(pdfBytes),
             contentType: "application/pdf",
@@ -1846,13 +2376,19 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
             bodyTextTemplate: relievingCoverDef?.bodyTextTemplate ?? undefined,
             variables: { ...vars, portal_url: portalUrl },
           });
-          subject = renderedCover.subject;
-          bodyHtml = renderedCover.bodyHtml;
-          bodyText = renderedCover.bodyText;
+          prep.subject = renderedCover.subject;
+          prep.bodyHtml = renderedCover.bodyHtml;
+          prep.bodyText = renderedCover.bodyText;
         } else {
           if (!customTemplateRow) {
             throw new Error("Custom template record is missing.");
           }
+          if (customTemplateRow.status !== "approved") {
+            throw new Error(
+              `Template "${customTemplateRow.name}" is "${customTemplateRow.status}" and blocked from sending.`,
+            );
+          }
+
           const renderedCustom = renderCustomEmailContent({
             subjectTemplate: customTemplateRow.subject_template,
             bodyHtmlTemplate: customTemplateRow.body_html_template,
@@ -1864,15 +2400,22 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
               `Missing required placeholder values: ${renderedCustom.missingPlaceholders.join(", ")}`,
             );
           }
-          subject = renderedCustom.subject;
-          bodyHtml = renderedCustom.bodyHtml;
-          bodyText = renderedCustom.bodyText;
+          prep.subject = renderedCustom.subject;
+          prep.bodyHtml = renderedCustom.bodyHtml;
+          prep.bodyText = renderedCustom.bodyText;
 
           if (customAttachmentBytes) {
             const isRelievingCustom = isRelievingStyleCustomTemplate({
               templateName: customTemplateRow.name,
               attachmentFilename: customTemplateRow.attachment_filename,
               purposeCategory: customTemplateRow.purpose_category,
+              requiresRelievingApproval: Boolean(customTemplateRow.requires_relieving_approval),
+            });
+            const isEmployeeSpecific = isEmployeeSpecificLetterTemplate({
+              templateName: customTemplateRow.name,
+              attachmentFilename: customTemplateRow.attachment_filename,
+              purposeCategory: customTemplateRow.purpose_category,
+              description: customTemplateRow.description,
               requiresRelievingApproval: Boolean(customTemplateRow.requires_relieving_approval),
             });
             const effectiveDocMode: CustomDocumentMode = isRelievingCustom
@@ -1882,7 +2425,6 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
                 : "personalized";
 
             if (customTemplateRow.attachment_format === "docx") {
-              // Clone bytes per recipient so no mutable template state crosses recipients
               const freshDocxBytes = new Uint8Array(customAttachmentBytes);
               const savedMappings = Array.isArray(customTemplateRow.field_mappings)
                 ? (customTemplateRow.field_mappings as DocxFieldMappingRule[])
@@ -1907,12 +2449,16 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
               });
 
               if (effectiveDocMode === "static") {
-                if (isRelievingCustom) {
+                if (isEmployeeSpecific) {
                   throw new Error(
-                    "Blocked: Relieving Word document cannot be sent as a static unfilled attachment.",
+                    "Blocked: Employee-specific Word documents cannot be sent as unpersonalized static files.",
                   );
                 }
-                attachments.push({
+                prep.attachmentSha256 = crypto
+                  .createHash("sha256")
+                  .update(freshDocxBytes)
+                  .digest("hex");
+                prep.attachments.push({
                   filename: finalAttachmentName,
                   content: Buffer.from(freshDocxBytes),
                   contentType:
@@ -1920,11 +2466,27 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
                   contentDisposition: "attachment",
                 });
               } else {
+                const forbiddenList = Array.isArray(customTemplateRow.forbidden_source_literals)
+                  ? (customTemplateRow.forbidden_source_literals as string[])
+                  : [];
+                const otherNames = [...allBatchRecipientNames].filter(
+                  (n) => n.trim().toLowerCase() !== String(item.recipient_name).trim().toLowerCase(),
+                );
                 const personalized = personalizeDocxBuffer(freshDocxBytes, vars, {
                   fieldMappings: effectiveMappings,
+                  requirePersonalization: true,
+                  forbiddenSourceLiterals: forbiddenList,
+                  expectedEmployeeName: item.recipient_name,
+                  otherRecipientNames: otherNames,
                 });
+
                 if (personalized.buffer.byteLength === 0) {
                   throw new Error("Generated personalized DOCX buffer is empty.");
+                }
+                if (personalized.noReplacementsApplied || personalized.replacedPlaceholders.length === 0) {
+                  throw new Error(
+                    "Blocked unpersonalized DOCX: zero document fields were replaced for this recipient.",
+                  );
                 }
                 if (personalized.missingPlaceholders.length > 0) {
                   throw new Error(
@@ -1941,7 +2503,33 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
                     `Blocked unfilled relieving fields in DOCX: ${personalized.remainingBlankFields.join(", ")}`,
                   );
                 }
-                attachments.push({
+                if (personalized.leakedLiterals.length > 0) {
+                  throw new Error(
+                    `Blocked potential privacy leak: generated DOCX contains another person's name/literal (${personalized.leakedLiterals.join(", ")}).`,
+                  );
+                }
+                if (personalized.missingExpectedRecipientName) {
+                  throw new Error(
+                    `Blocked personalized DOCX: expected recipient name "${item.recipient_name}" missing from rendered content.`,
+                  );
+                }
+
+                const outSha256 = crypto
+                  .createHash("sha256")
+                  .update(personalized.buffer)
+                  .digest("hex");
+                if (
+                  customTemplateRow.attachment_sha256 &&
+                  outSha256 === customTemplateRow.attachment_sha256
+                ) {
+                  throw new Error(
+                    "Blocked: generated DOCX hash matches raw uploaded template verbatim.",
+                  );
+                }
+
+                prep.attachmentSha256 = outSha256;
+                prep.isPersonalizedDoc = true;
+                prep.attachments.push({
                   filename: finalAttachmentName,
                   content: Buffer.from(personalized.buffer),
                   contentType:
@@ -1962,19 +2550,36 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
 
               if (customTemplateRow.pdf_mode === "fillable") {
                 const filled = await personalizeFillablePdf(freshPdfBytes, vars);
+                if (filled.filledFields.length === 0) {
+                  throw new Error("Blocked PDF: zero fillable form fields were populated.");
+                }
                 if (filled.missingPlaceholders.length > 0) {
                   throw new Error(
                     `Missing PDF field values: ${filled.missingPlaceholders.join(", ")}`,
                   );
                 }
-                attachments.push({
+                prep.attachmentSha256 = crypto
+                  .createHash("sha256")
+                  .update(filled.buffer)
+                  .digest("hex");
+                prep.isPersonalizedDoc = true;
+                prep.attachments.push({
                   filename: finalPdfName,
                   content: Buffer.from(filled.buffer),
                   contentType: "application/pdf",
                   contentDisposition: "attachment",
                 });
               } else {
-                attachments.push({
+                if (isEmployeeSpecific) {
+                  throw new Error(
+                    "Blocked: Employee-specific letters cannot be sent as a static non-fillable PDF.",
+                  );
+                }
+                prep.attachmentSha256 = crypto
+                  .createHash("sha256")
+                  .update(freshPdfBytes)
+                  .digest("hex");
+                prep.attachments.push({
                   filename: finalPdfName,
                   content: Buffer.from(freshPdfBytes),
                   contentType: "application/pdf",
@@ -1984,18 +2589,60 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
             }
           }
         }
+      } catch (err) {
+        prep.errorMessage = err instanceof Error ? err.message : "Failed preparing recipient email.";
+      }
 
-        // Send strictly ONE individualized email per employee (NO CC / NO BCC list)
+      if (!prep.errorMessage && prep.isPersonalizedDoc && prep.attachmentSha256) {
+        const priorOwner = existingBatchHashes.get(prep.attachmentSha256);
+        if (priorOwner && priorOwner !== String(item.recipient_record_id)) {
+          prep.errorMessage =
+            "Blocked: generated personalized attachment hash matched an earlier recipient's document in this batch.";
+        } else {
+          const list = chunkPersonalizedHashes.get(prep.attachmentSha256) ?? [];
+          list.push(prep);
+          chunkPersonalizedHashes.set(prep.attachmentSha256, list);
+        }
+      }
+
+      preparedList.push(prep);
+    }
+
+    // Halt all colliding distinct recipients BEFORE any SMTP send in this chunk
+    for (const [, colliding] of chunkPersonalizedHashes.entries()) {
+      const distinctRecipients = new Set(colliding.map((p) => String(p.item.recipient_record_id)));
+      if (distinctRecipients.size > 1) {
+        for (const p of colliding) {
+          p.errorMessage =
+            "Blocked before SMTP handoff: distinct recipients produced identical personalized attachments.";
+        }
+      }
+    }
+
+    let processedCount = 0;
+
+    // Phase B: Dispatch ONLY pre-validated unique items & persist audit hashes
+    for (let idx = 0; idx < preparedList.length; idx++) {
+      const prep = preparedList[idx]!;
+      const { item, vars } = prep;
+      const templateVersion = customTemplateRow?.version ?? batchRow.template_version ?? null;
+
+      try {
+        if (prep.errorMessage) {
+          throw new Error(prep.errorMessage);
+        }
+
         const sendResult = await transport.send({
           to: item.recipient_email,
-          subject,
-          html: bodyHtml,
-          text: bodyText,
+          subject: prep.subject,
+          html: prep.bodyHtml,
+          text: prep.bodyText,
           idempotencyKey: item.idempotency_key,
-          attachments: attachments.length > 0 ? attachments : undefined,
+          attachments: prep.attachments.length > 0 ? prep.attachments : undefined,
         });
 
         const nowIso = new Date().toISOString();
+        const redactedVars = redactConfidentialVariablesForLog(vars);
         const { data: logMsg } = await db
           .from("email_messages")
           .upsert(
@@ -2007,10 +2654,10 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
                   : `custom:${customTemplateRow?.id ?? "template"}`,
               recipient_email: item.recipient_email,
               recipient_name: item.recipient_name,
-              subject,
-              body_html: bodyHtml,
-              body_text: bodyText,
-              variables_payload: vars,
+              subject: prep.subject,
+              body_html: prep.bodyHtml,
+              body_text: prep.bodyText,
+              variables_payload: redactedVars,
               is_test: false,
               status: sendResult.status,
               provider: sendResult.provider,
@@ -2026,18 +2673,29 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
           .select("id")
           .maybeSingle();
 
-        await db
+        const itemUpdatePayload: Record<string, unknown> = {
+          status: sendResult.status,
+          attempts: Number(item.attempts ?? 0) + Math.max(1, sendResult.attemptsUsed),
+          provider_message_id: sendResult.ok ? sendResult.providerMessageId : null,
+          smtp_response: sendResult.ok ? sendResult.smtpResponse : null,
+          error_message: sendResult.ok ? null : sendResult.errorMessage,
+          email_message_id: logMsg?.id ?? null,
+          template_version: templateVersion,
+          attachment_sha256: prep.attachmentSha256,
+          sent_at: sendResult.ok ? nowIso : null,
+        };
+        const upRes = await db
           .from("email_dispatch_items")
-          .update({
-            status: sendResult.status,
-            attempts: Number(item.attempts ?? 0) + Math.max(1, sendResult.attemptsUsed),
-            provider_message_id: sendResult.ok ? sendResult.providerMessageId : null,
-            smtp_response: sendResult.ok ? sendResult.smtpResponse : null,
-            error_message: sendResult.ok ? null : sendResult.errorMessage,
-            email_message_id: logMsg?.id ?? null,
-            sent_at: sendResult.ok ? nowIso : null,
-          })
+          .update(itemUpdatePayload)
           .eq("id", item.id);
+        if (upRes.error && isMissingSchemaResourceError(upRes.error)) {
+          const {
+            template_version: _tv,
+            attachment_sha256: _sha,
+            ...legacyUpdate
+          } = itemUpdatePayload;
+          await db.from("email_dispatch_items").update(legacyUpdate).eq("id", item.id);
+        }
 
         if (sendResult.ok && item.relieving_case_id) {
           // NEVER alter relieving_cases.status or profiles.employment_status — track email status only!
@@ -2061,18 +2719,24 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Failed sending recipient email.";
-        await db
+        const failPayload: Record<string, unknown> = {
+          status: "failed",
+          attempts: Number(item.attempts ?? 0) + 1,
+          error_message: msg,
+          template_version: templateVersion,
+        };
+        const failRes = await db
           .from("email_dispatch_items")
-          .update({
-            status: "failed",
-            attempts: Number(item.attempts ?? 0) + 1,
-            error_message: msg,
-          })
+          .update(failPayload)
           .eq("id", item.id);
+        if (failRes.error && isMissingSchemaResourceError(failRes.error)) {
+          const { template_version: _tv, ...legacyFail } = failPayload;
+          await db.from("email_dispatch_items").update(legacyFail).eq("id", item.id);
+        }
       }
 
       processedCount++;
-      if (idx < items.length - 1) {
+      if (idx < preparedList.length - 1 && !prep.errorMessage) {
         await sleep(SMTP_BULK_PACING_MS);
       }
     }

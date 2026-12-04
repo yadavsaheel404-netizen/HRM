@@ -53,7 +53,9 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  archiveCustomEmailTemplate,
   cancelQueuedBatchItems,
+  convertStoredCustomDocxTemplate,
   createBulkDispatchBatch,
   getDispatchBatchDetail,
   inspectStoredCustomTemplate,
@@ -66,21 +68,28 @@ import {
 } from "@/lib/email-center-bulk.functions";
 import {
   buildPersonalizedAttachmentFilename,
+  classifyCustomTemplateDocumentHealth,
   deduplicateRecipientDispatches,
   evaluateCustomTemplateRecipientReadiness,
   extractDocxPlaceholders,
+  extractTemplatePlaceholdersFromStrings,
   inspectPdfTemplate,
+  isEmployeeSpecificLetterTemplate,
   isRelievingStyleCustomTemplate,
   validateUploadedTemplateFile,
 } from "@/lib/email-center/custom-templates";
 import {
   CUSTOM_TEMPLATE_PLACEHOLDERS,
   OFFICIAL_SENDER_DISPLAY,
+  PER_RECIPIENT_EDITABLE_PLACEHOLDERS,
   STATIC_PDF_WARNING_MESSAGE,
+  type CustomDocumentHealthStatus,
   type CustomDocumentMode,
   type CustomEmailTemplateRecord,
+  type CustomTemplatePlaceholderKey,
   type CustomTemplateRecipientType,
   type CustomTemplateStatus,
+  type DetectedHardcodedFieldCandidate,
   type DocxFieldMappingRule,
   type EmailCenterRecipientItem,
   type EmailDispatchBatchRecord,
@@ -117,6 +126,22 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
+}
+
+function healthBadgeVariant(
+  status: CustomDocumentHealthStatus,
+): "success" | "warning" | "destructive" | "outline" | "neutral" {
+  if (status === "personalized_valid") return "success";
+  if (status === "static") return "neutral";
+  if (status === "requires_field_mapping" || status === "missing_required_fields") return "warning";
+  return "destructive";
+}
+
+function formatPlaceholderColumnLabel(key: string): string {
+  return key
+    .split("_")
+    .map((p) => (p === "ctc" ? "CTC" : p.charAt(0).toUpperCase() + p.slice(1)))
+    .join(" ");
 }
 
 export function CustomTemplatesWorkspace({
@@ -176,6 +201,11 @@ export function CustomTemplatesWorkspace({
   const [fieldMappings, setFieldMappings] = useState<DocxFieldMappingRule[]>([]);
   const [requiresRelievingApproval, setRequiresRelievingApproval] = useState(false);
   const [inspectingStored, setInspectingStored] = useState(false);
+  const [convertingTemplate, setConvertingTemplate] = useState(false);
+  const [archivingTemplate, setArchivingTemplate] = useState(false);
+  const [hardcodedCandidates, setHardcodedCandidates] = useState<DetectedHardcodedFieldCandidate[]>(
+    [],
+  );
 
   const [pendingUpload, setPendingUpload] = useState<{
     fileName: string;
@@ -183,8 +213,10 @@ export function CustomTemplatesWorkspace({
     base64Data: string;
     format: "docx" | "pdf";
     detectedPlaceholders: string[];
+    documentPlaceholders: string[];
     pdfMode: "static" | "fillable" | null;
     warning: string | null;
+    hasLikelyHardcodedPii?: boolean;
     hasImages?: boolean;
     hasTables?: boolean;
     hasHeaderOrFooter?: boolean;
@@ -200,6 +232,9 @@ export function CustomTemplatesWorkspace({
   const [perRecipientOverrides, setPerRecipientOverrides] = useState<
     Record<string, RecipientEmailMode>
   >({});
+  const [perRecipientFieldOverrides, setPerRecipientFieldOverrides] = useState<
+    Record<string, Record<string, string>>
+  >({});
 
   // Live preview state
   const [sampleRecipientId, setSampleRecipientId] = useState<string>("");
@@ -210,10 +245,16 @@ export function CustomTemplatesWorkspace({
     bodyHtml: string;
     bodyText: string;
     detectedPlaceholders: string[];
+    documentPlaceholders: string[];
+    replacedPlaceholders: string[];
+    replacedValues: Record<string, string>;
+    noReplacementsApplied: boolean;
+    leakedLiterals: string[];
     missingPlaceholders: string[];
     unresolvedPlaceholders: string[];
     remainingBlankFields: string[];
     isVerifiedClean: boolean;
+    attachmentSha256: string | null;
     resolvedAttachmentFilename: string | null;
     pdfMode: "static" | "fillable" | null;
     pdfWarning: string | null;
@@ -229,6 +270,10 @@ export function CustomTemplatesWorkspace({
     attachmentFilename: string;
     mimeType: string;
     isVerifiedClean: boolean;
+    noReplacementsApplied: boolean;
+    replacedValues: Record<string, string>;
+    leakedLiterals: string[];
+    attachmentSha256: string | null;
     missingPlaceholders: string[];
     unresolvedPlaceholders: string[];
     remainingBlankFields: string[];
@@ -242,6 +287,10 @@ export function CustomTemplatesWorkspace({
     attachmentFilename: "",
     mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     isVerifiedClean: true,
+    noReplacementsApplied: false,
+    replacedValues: {},
+    leakedLiterals: [],
+    attachmentSha256: null,
     missingPlaceholders: [],
     unresolvedPlaceholders: [],
     remainingBlankFields: [],
@@ -276,6 +325,7 @@ export function CustomTemplatesWorkspace({
       setRequiresElevatedApproval(activeTemplate.requiresElevatedApproval);
       setDocumentMode(activeTemplate.documentMode ?? "personalized");
       setFieldMappings(activeTemplate.fieldMappings ?? []);
+      setHardcodedCandidates([]);
       setRequiresRelievingApproval(Boolean(activeTemplate.requiresRelievingApproval));
       setPendingUpload(null);
       setClearAttachment(false);
@@ -299,12 +349,27 @@ export function CustomTemplatesWorkspace({
     setRequiresElevatedApproval(false);
     setDocumentMode("personalized");
     setFieldMappings([]);
+    setHardcodedCandidates([]);
     setRequiresRelievingApproval(false);
     setPendingUpload(null);
     setClearAttachment(false);
     setPreviewResult(null);
     onChangeSubTab("compose");
   };
+
+  const buildExactTextMappingsFromCandidates = (
+    candidates: DetectedHardcodedFieldCandidate[],
+  ): DocxFieldMappingRule[] =>
+    candidates.map((c) => ({
+      id: `map-exact-${c.id}`,
+      placeholder: c.suggestedPlaceholder,
+      label: `${c.detectedText} (${c.category})`,
+      paragraphIndex: c.paragraphIndex,
+      anchorSnippet: c.detectedText.slice(0, 40),
+      sourceLiteral: c.detectedText,
+      strategy: "exact_text_in_paragraph" as const,
+      enabled: true,
+    }));
 
   const handleFilePicked = async (file: File | null) => {
     if (!file) return;
@@ -323,10 +388,18 @@ export function CustomTemplatesWorkspace({
 
       if (validation.format === "docx") {
         const info = extractDocxPlaceholders(bytes);
-        const suggested = info.blankDetection.suggestedMappings;
-        if (suggested.length > 0) {
-          setFieldMappings(suggested);
+        const blankSuggested = info.blankDetection.suggestedMappings;
+        const hcCandidates = info.hardcodedDetection.candidates;
+        setHardcodedCandidates(hcCandidates);
+
+        let initialMappings: DocxFieldMappingRule[] = [];
+        if (blankSuggested.length > 0) {
+          initialMappings = blankSuggested;
+        } else if (info.detectedPlaceholders.length === 0 && hcCandidates.length > 0) {
+          initialMappings = buildExactTextMappingsFromCandidates(hcCandidates);
         }
+        setFieldMappings(initialMappings);
+
         const isRelievingDoc =
           info.blankDetection.isLikelyRelievingTemplate ||
           isRelievingStyleCustomTemplate({
@@ -339,36 +412,52 @@ export function CustomTemplatesWorkspace({
           setRequiresRelievingApproval(true);
         }
 
-        const mergedPlaceholders = [
+        const docPlaceholders = [
           ...new Set([
             ...info.detectedPlaceholders,
-            ...suggested.filter((m) => m.enabled).map((m) => m.placeholder),
+            ...initialMappings.filter((m) => m.enabled).map((m) => m.placeholder),
           ]),
         ];
+
+        const warningMsg =
+          info.detectedPlaceholders.length === 0 && hcCandidates.length > 0
+            ? `Static Word document detected (0 {{placeholders}}). Found ${hcCandidates.length} hardcoded employee/offer value(s) — review field mappings and convert before approving/sending.`
+            : info.detectedPlaceholders.length === 0 && !info.blankDetection.hasUnmappedBlanks
+              ? "Warning: 0 document placeholders found in this Word file. Personalized dispatch is blocked until fields are mapped or converted."
+              : info.blankDetection.hasUnmappedBlanks && blankSuggested.length > 0
+                ? `Detected ${blankSuggested.filter((m) => m.enabled).length} blank template field(s) mapped automatically for personalization.`
+                : info.unsupportedPlaceholders.length > 0
+                  ? `Unsupported placeholders detected: ${info.unsupportedPlaceholders.join(", ")}`
+                  : null;
 
         setPendingUpload({
           fileName: validation.safeFileName,
           mimeType: validation.normalizedMime,
           base64Data: arrayBufferToBase64(ab),
           format: "docx",
-          detectedPlaceholders: mergedPlaceholders,
+          detectedPlaceholders: docPlaceholders,
+          documentPlaceholders: info.detectedPlaceholders,
           pdfMode: null,
-          warning:
-            info.blankDetection.hasUnmappedBlanks && suggested.length > 0
-              ? `Detected ${suggested.filter((m) => m.enabled).length} blank template field(s) mapped automatically for personalization.`
-              : info.unsupportedPlaceholders.length > 0
-                ? `Unsupported placeholders detected: ${info.unsupportedPlaceholders.join(", ")}`
-                : null,
+          warning: warningMsg,
+          hasLikelyHardcodedPii: info.hardcodedDetection.hasLikelyHardcodedPii,
           hasImages: info.hasImages,
           hasTables: info.hasTables,
           hasHeaderOrFooter: info.hasHeaderOrFooter,
         });
-        toast.success(
-          `Word template verified (${mergedPlaceholders.length} personalized field(s) mapped).`,
-        );
+
+        if (docPlaceholders.length > 0) {
+          toast.success(
+            `Word template verified (${docPlaceholders.length} personalized document field(s)).`,
+          );
+        } else {
+          toast.warning(
+            "Uploaded Word document has 0 placeholders. Review Document Fields or mark as Static Document if it is not employee-specific.",
+          );
+        }
       } else {
         const pdfInfo = await inspectPdfTemplate(bytes);
         setFieldMappings([]);
+        setHardcodedCandidates([]);
         if (pdfInfo.mode === "static") {
           setDocumentMode("static");
         } else {
@@ -380,6 +469,7 @@ export function CustomTemplatesWorkspace({
           base64Data: arrayBufferToBase64(ab),
           format: "pdf",
           detectedPlaceholders: pdfInfo.detectedPlaceholders,
+          documentPlaceholders: pdfInfo.detectedPlaceholders,
           pdfMode: pdfInfo.mode,
           warning: pdfInfo.warning,
         });
@@ -418,20 +508,80 @@ export function CustomTemplatesWorkspace({
       const res = await inspectStoredCustomTemplate({
         data: { templateId: activeTemplate.id },
       });
-      setFieldMappings(res.suggestedMappings);
+      setHardcodedCandidates(res.detectedHardcodedCandidates ?? []);
+      if (res.suggestedMappings.length > 0) {
+        setFieldMappings(res.suggestedMappings);
+      } else if ((res.detectedHardcodedCandidates ?? []).length > 0) {
+        setFieldMappings(buildExactTextMappingsFromCandidates(res.detectedHardcodedCandidates));
+      }
       if (res.isLikelyRelievingTemplate) {
         setDocumentMode("personalized");
         setRequiresRelievingApproval(true);
       }
-      toast.success(
-        res.suggestedMappings.length > 0
-          ? `Detected ${res.suggestedMappings.filter((m) => m.enabled).length} field mapping(s) in stored template. Save/Publish to apply.`
-          : "Inspected stored document: all explicit placeholders are listed.",
-      );
+      if ((res.detectedHardcodedCandidates ?? []).length > 0) {
+        toast.warning(
+          `Detected ${res.detectedHardcodedCandidates.length} hardcoded employee/offer field(s). Confirm mappings below and click "Convert to Reusable Template".`,
+        );
+      } else {
+        toast.success(
+          res.documentPlaceholders.length > 0
+            ? `Verified ${res.documentPlaceholders.length} document placeholder(s) / mapping(s).`
+            : "0 document placeholders detected in stored attachment.",
+        );
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed inspecting stored template.");
     } finally {
       setInspectingStored(false);
+    }
+  };
+
+  const handleConvertStoredTemplate = async () => {
+    if (!activeTemplate) return;
+    const enabledCount = fieldMappings.filter((m) => m.enabled).length;
+    if (enabledCount === 0) {
+      toast.error("Enable at least one mapped document field before converting.");
+      return;
+    }
+    setConvertingTemplate(true);
+    try {
+      const res = await convertStoredCustomDocxTemplate({
+        data: {
+          templateId: activeTemplate.id,
+          mappings: fieldMappings,
+        },
+      });
+      await queryClient.invalidateQueries({ queryKey: ["custom-email-templates"] });
+      onSelectTemplateId(res.template.id);
+      setFieldMappings([]);
+      setHardcodedCandidates([]);
+      setDocumentMode("personalized");
+      toast.success(
+        `Converted to reusable v${res.template.version} template (${res.insertedPlaceholders.length} placeholder(s)); v1 archived in version history. Preview before approving.`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Template conversion failed.");
+    } finally {
+      setConvertingTemplate(false);
+    }
+  };
+
+  const handleArchiveUnsafeTemplate = async () => {
+    if (!activeTemplate) return;
+    setArchivingTemplate(true);
+    try {
+      await archiveCustomEmailTemplate({
+        data: {
+          templateId: activeTemplate.id,
+          reason: "Archived due to unpersonalized static attachment pending v2 placeholder conversion.",
+        },
+      });
+      await queryClient.invalidateQueries({ queryKey: ["custom-email-templates"] });
+      toast.success(`Template "${activeTemplate.name}" archived pending conversion.`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Archiving template failed.");
+    } finally {
+      setArchivingTemplate(false);
     }
   };
 
@@ -493,13 +643,87 @@ export function CustomTemplatesWorkspace({
     if (!activeTemplate) return null;
     const activeMappings =
       fieldMappings.length > 0 ? fieldMappings : activeTemplate.fieldMappings;
+    const enabledMapped = activeMappings.filter((m) => m.enabled).map((m) => m.placeholder);
+    const derivedDocPlaceholders = [
+      ...new Set([...(activeTemplate.documentPlaceholders ?? []), ...enabledMapped]),
+    ];
     return {
       ...activeTemplate,
       documentMode,
       fieldMappings: activeMappings,
+      documentPlaceholders: derivedDocPlaceholders,
       requiresRelievingApproval,
     };
   }, [activeTemplate, fieldMappings, documentMode, requiresRelievingApproval]);
+
+  const activeDocumentHealth = useMemo(() => {
+    if (pendingUpload) {
+      return classifyCustomTemplateDocumentHealth({
+        name: name || pendingUpload.fileName,
+        description,
+        purposeCategory,
+        attachmentFormat: pendingUpload.format,
+        attachmentFilename: pendingUpload.fileName,
+        documentMode,
+        pdfMode: pendingUpload.pdfMode,
+        fieldMappings,
+        requiresRelievingApproval,
+        detectedPlaceholders: pendingUpload.detectedPlaceholders,
+        documentPlaceholders: [
+          ...new Set([
+            ...pendingUpload.documentPlaceholders,
+            ...fieldMappings.filter((m) => m.enabled).map((m) => m.placeholder),
+          ]),
+        ],
+      });
+    }
+    if (effectiveTemplateForValidation) {
+      return classifyCustomTemplateDocumentHealth(effectiveTemplateForValidation);
+    }
+    return null;
+  }, [
+    pendingUpload,
+    name,
+    description,
+    purposeCategory,
+    documentMode,
+    fieldMappings,
+    requiresRelievingApproval,
+    effectiveTemplateForValidation,
+  ]);
+
+  const emailPlaceholdersList = useMemo(
+    () =>
+      extractTemplatePlaceholdersFromStrings([
+        subjectTemplate,
+        bodyHtmlTemplate,
+        bodyTextTemplate,
+      ]),
+    [subjectTemplate, bodyHtmlTemplate, bodyTextTemplate],
+  );
+
+  const documentPlaceholdersList = useMemo(() => {
+    const baseDoc = pendingUpload
+      ? pendingUpload.documentPlaceholders
+      : (activeTemplate?.documentPlaceholders ?? []);
+    const mapped = fieldMappings.filter((m) => m.enabled).map((m) => m.placeholder);
+    return [...new Set([...baseDoc, ...mapped])];
+  }, [pendingUpload, activeTemplate, fieldMappings]);
+
+  const editableOfferColumns = useMemo(() => {
+    const editableSet = new Set<string>(PER_RECIPIENT_EDITABLE_PLACEHOLDERS);
+    const docKeys = documentPlaceholdersList.filter((k) => editableSet.has(k));
+    if (docKeys.length > 0) return docKeys;
+    return ["letter_date", "joining_date", "designation", "stipend"];
+  }, [documentPlaceholdersList]);
+
+  const isApproveBlocked = useMemo(() => {
+    if (!activeDocumentHealth) return false;
+    return (
+      activeDocumentHealth.status === "blocked" ||
+      activeDocumentHealth.status === "requires_field_mapping"
+    );
+  }, [activeDocumentHealth]);
 
   const evaluatedRecipients = useMemo(() => {
     if (!effectiveTemplateForValidation) return [];
@@ -510,9 +734,17 @@ export function CustomTemplatesWorkspace({
         recipient,
         defaultEmailMode,
         overrideMode: perRecipientOverrides[recipient.recordId],
+        documentPlaceholders: effectiveTemplateForValidation.documentPlaceholders,
+        fieldOverrides: perRecipientFieldOverrides[recipient.recordId],
       }),
     }));
-  }, [effectiveTemplateForValidation, selectedRecipients, defaultEmailMode, perRecipientOverrides]);
+  }, [
+    effectiveTemplateForValidation,
+    selectedRecipients,
+    defaultEmailMode,
+    perRecipientOverrides,
+    perRecipientFieldOverrides,
+  ]);
 
   const readyRecipients = useMemo(
     () => evaluatedRecipients.filter((r) => r.evalRes.ready),
@@ -551,13 +783,14 @@ export function CustomTemplatesWorkspace({
     }
     setPreviewBusy(true);
     try {
+      const sampleId = sampleRecipientId || selectedRecipients[0]?.recordId || null;
       const res = await previewCustomEmailTemplate({
         data: {
           templateId: activeTemplate.id,
-          sampleRecipientRecordId:
-            sampleRecipientId || selectedRecipients[0]?.recordId || null,
+          sampleRecipientRecordId: sampleId,
           overrideFieldMappings: fieldMappings.length > 0 ? fieldMappings : undefined,
           overrideDocumentMode: documentMode,
+          fieldOverrides: sampleId ? perRecipientFieldOverrides[sampleId] : undefined,
         },
       });
       if (fieldMappings.length === 0 && res.suggestedMappings.length > 0) {
@@ -568,10 +801,16 @@ export function CustomTemplatesWorkspace({
         bodyHtml: res.bodyHtml,
         bodyText: res.bodyText,
         detectedPlaceholders: res.detectedPlaceholders,
+        documentPlaceholders: res.documentPlaceholders,
+        replacedPlaceholders: res.replacedPlaceholders,
+        replacedValues: res.replacedValues,
+        noReplacementsApplied: res.noReplacementsApplied,
+        leakedLiterals: res.leakedLiterals,
         missingPlaceholders: res.missingPlaceholders,
         unresolvedPlaceholders: res.unresolvedPlaceholders,
         remainingBlankFields: res.remainingBlankFields,
         isVerifiedClean: res.isVerifiedClean,
+        attachmentSha256: res.attachmentSha256,
         resolvedAttachmentFilename: res.resolvedAttachmentFilename,
         pdfMode: res.pdfMode,
         pdfWarning: res.pdfWarning,
@@ -618,6 +857,10 @@ export function CustomTemplatesWorkspace({
       attachmentFilename: expectedFilename,
       mimeType,
       isVerifiedClean: false,
+      noReplacementsApplied: false,
+      replacedValues: {},
+      leakedLiterals: [],
+      attachmentSha256: null,
       missingPlaceholders: [],
       unresolvedPlaceholders: [],
       remainingBlankFields: [],
@@ -633,6 +876,7 @@ export function CustomTemplatesWorkspace({
           sampleRecipientRecordId: recipient.recordId,
           overrideFieldMappings: fieldMappings.length > 0 ? fieldMappings : undefined,
           overrideDocumentMode: documentMode,
+          fieldOverrides: perRecipientFieldOverrides[recipient.recordId],
         },
       });
       setDocModal({
@@ -642,6 +886,10 @@ export function CustomTemplatesWorkspace({
         attachmentFilename: res.resolvedAttachmentFilename ?? expectedFilename,
         mimeType,
         isVerifiedClean: res.isVerifiedClean,
+        noReplacementsApplied: res.noReplacementsApplied,
+        replacedValues: res.replacedValues,
+        leakedLiterals: res.leakedLiterals,
+        attachmentSha256: res.attachmentSha256,
         missingPlaceholders: res.missingPlaceholders,
         unresolvedPlaceholders: res.unresolvedPlaceholders,
         remainingBlankFields: res.remainingBlankFields,
@@ -670,6 +918,7 @@ export function CustomTemplatesWorkspace({
           recipientRecordIds: readyRecipients.map((r) => r.recipient.recordId),
           defaultEmailMode,
           perRecipientEmailOverrides: perRecipientOverrides,
+          perRecipientFieldOverrides,
           confirmApproved: true,
         },
       });
@@ -842,54 +1091,60 @@ export function CustomTemplatesWorkspace({
               </div>
             ) : (
               <div className="grid gap-3 md:grid-cols-2">
-                {templates.map((t) => (
-                  <div
-                    key={t.id}
-                    className={`rounded-lg border p-3.5 text-xs space-y-2 cursor-pointer transition-colors ${
-                      activeTemplate?.id === t.id
-                        ? "border-primary bg-primary/5"
-                        : "border-border hover:bg-muted/30"
-                    }`}
-                    onClick={() => {
-                      onSelectTemplateId(t.id);
-                      onChangeSubTab("compose");
-                    }}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="font-semibold text-sm text-foreground">{t.name}</p>
-                        <p className="text-[11px] text-muted-foreground">{t.description || t.purposeCategory}</p>
+                {templates.map((t) => {
+                  const health = classifyCustomTemplateDocumentHealth(t);
+                  return (
+                    <div
+                      key={t.id}
+                      className={`rounded-lg border p-3.5 text-xs space-y-2 cursor-pointer transition-colors ${
+                        activeTemplate?.id === t.id
+                          ? "border-primary bg-primary/5"
+                          : "border-border hover:bg-muted/30"
+                      }`}
+                      onClick={() => {
+                        onSelectTemplateId(t.id);
+                        onChangeSubTab("compose");
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <p className="font-semibold text-sm text-foreground">{t.name}</p>
+                          <p className="text-[11px] text-muted-foreground">{t.description || t.purposeCategory}</p>
+                        </div>
+                        <Badge
+                          variant={
+                            t.status === "approved"
+                              ? "success"
+                              : t.status === "archived"
+                                ? "neutral"
+                                : "outline"
+                          }
+                          className="text-[10px] uppercase"
+                        >
+                          {t.status} • v{t.version}
+                        </Badge>
                       </div>
-                      <Badge
-                        variant={
-                          t.status === "approved"
-                            ? "success"
-                            : t.status === "archived"
-                              ? "neutral"
-                              : "outline"
-                        }
-                        className="text-[10px] uppercase"
-                      >
-                        {t.status} • v{t.version}
-                      </Badge>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={healthBadgeVariant(health.status)} className="text-[10px]">
+                          {health.label}
+                        </Badge>
+                        <Badge variant="outline" className="text-[10px] uppercase">
+                          {t.attachmentFormat === "none"
+                            ? "Email Body Only"
+                            : `${t.attachmentFormat}${t.pdfMode ? ` (${t.pdfMode})` : ""}`}
+                        </Badge>
+                        <Badge variant="outline" className="text-[10px] uppercase">
+                          Default: {t.defaultEmailMode}
+                        </Badge>
+                        {t.attachmentFilename ? (
+                          <span className="truncate font-mono text-[10px] text-muted-foreground">
+                            {t.attachmentFilename}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant="outline" className="text-[10px] uppercase">
-                        {t.attachmentFormat === "none"
-                          ? "Email Body Only"
-                          : `${t.attachmentFormat}${t.pdfMode ? ` (${t.pdfMode})` : ""}`}
-                      </Badge>
-                      <Badge variant="outline" className="text-[10px] uppercase">
-                        Default: {t.defaultEmailMode}
-                      </Badge>
-                      {t.attachmentFilename ? (
-                        <span className="truncate font-mono text-[10px] text-muted-foreground">
-                          {t.attachmentFilename}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </TabsContent>
@@ -1102,27 +1357,107 @@ export function CustomTemplatesWorkspace({
               </div>
             </div>
 
-            {/* Supported Placeholders Cheat-sheet */}
-            <div className="rounded-md border border-border bg-muted/30 p-2.5 text-[11px]">
-              <span className="font-semibold">Supported Employee Placeholders: </span>
-              <span className="flex flex-wrap gap-1 mt-1">
-                {CUSTOM_TEMPLATE_PLACEHOLDERS.map((p) => (
-                  <code
-                    key={p}
-                    className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px]"
-                  >
-                    {`{{${p}}}`}
-                  </code>
-                ))}
-              </span>
+            {/* Supported & Detected Placeholders Split Summary */}
+            <div className="rounded-md border border-border bg-muted/30 p-2.5 text-[11px] space-y-2">
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div>
+                  <span className="font-semibold text-foreground">
+                    Email Subject / Body Placeholders ({emailPlaceholdersList.length}):
+                  </span>
+                  <div className="flex flex-wrap gap-1 mt-1">
+                    {emailPlaceholdersList.length > 0 ? (
+                      emailPlaceholdersList.map((p) => (
+                        <code
+                          key={p}
+                          className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px]"
+                        >
+                          {`{{${p}}}`}
+                        </code>
+                      ))
+                    ) : (
+                      <span className="text-muted-foreground">None</span>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <span className="font-semibold text-foreground">
+                    Document Attachment Placeholders ({documentPlaceholdersList.length}):
+                  </span>
+                  <div className="flex flex-wrap gap-1 mt-1">
+                    {documentPlaceholdersList.length > 0 ? (
+                      documentPlaceholdersList.map((p) => (
+                        <code
+                          key={p}
+                          className="rounded border border-primary/40 bg-primary/5 px-1.5 py-0.5 text-[10px] text-primary"
+                        >
+                          {`{{${p}}}`}
+                        </code>
+                      ))
+                    ) : (
+                      <span className="font-medium text-destructive">
+                        0 document fields mapped (cannot pass personalized attachment validation)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <details>
+                <summary className="cursor-pointer font-medium text-muted-foreground">
+                  View all {CUSTOM_TEMPLATE_PLACEHOLDERS.length} supported placeholders
+                </summary>
+                <span className="flex flex-wrap gap-1 mt-1.5">
+                  {CUSTOM_TEMPLATE_PLACEHOLDERS.map((p) => (
+                    <code
+                      key={p}
+                      className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px]"
+                    >
+                      {`{{${p}}}`}
+                    </code>
+                  ))}
+                </span>
+              </details>
             </div>
+
+            {activeDocumentHealth &&
+            (activeDocumentHealth.status === "blocked" ||
+              activeDocumentHealth.status === "requires_field_mapping") ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+              >
+                <div className="flex items-start gap-2 max-w-2xl">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">{activeDocumentHealth.label}</p>
+                    <p>{activeDocumentHealth.reason}</p>
+                  </div>
+                </div>
+                {canManage && activeTemplate && activeTemplate.status !== "archived" ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={archivingTemplate}
+                    className="h-7 border-destructive/40 bg-background text-[11px] text-destructive hover:bg-destructive/10"
+                    onClick={() => void handleArchiveUnsafeTemplate()}
+                  >
+                    {archivingTemplate ? "Archiving..." : "Archive Pending Conversion"}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
 
             {/* Controlled Document Mode + DOCX Field Mapping Panel */}
             <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <p className="font-semibold text-foreground">
-                    Document Personalization &amp; Attachment Naming
+                  <p className="font-semibold text-foreground flex items-center gap-2">
+                    <span>Document Personalization &amp; Attachment Naming</span>
+                    {activeDocumentHealth ? (
+                      <Badge variant={healthBadgeVariant(activeDocumentHealth.status)} className="text-[10px]">
+                        {activeDocumentHealth.label}
+                      </Badge>
+                    ) : null}
                   </p>
                   <p className="text-[11px] text-muted-foreground">
                     Output filename:{" "}
@@ -1153,7 +1488,18 @@ export function CustomTemplatesWorkspace({
                     <Button
                       type="button"
                       size="sm"
-                      disabled={!canManage || requiresRelievingApproval}
+                      disabled={
+                        !canManage ||
+                        requiresRelievingApproval ||
+                        isEmployeeSpecificLetterTemplate({
+                          templateName: name || pendingUpload?.fileName || activeTemplate?.name,
+                          attachmentFilename:
+                            pendingUpload?.fileName || activeTemplate?.attachmentFilename,
+                          purposeCategory,
+                          description,
+                          requiresRelievingApproval,
+                        })
+                      }
                       variant={documentMode === "static" ? "default" : "ghost"}
                       className="h-7 px-2.5 text-[11px] font-semibold"
                       onClick={() => setDocumentMode("static")}
@@ -1181,21 +1527,42 @@ export function CustomTemplatesWorkspace({
                 </label>
 
                 {canManage && activeTemplate?.attachmentFilename ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-7 text-[11px]"
-                    disabled={inspectingStored}
-                    onClick={() => void handleInspectStoredTemplate()}
-                  >
-                    <RefreshCw
-                      className={`mr-1 size-3 ${inspectingStored ? "animate-spin" : ""}`}
-                    />
-                    {inspectingStored ? "Inspecting..." : "Inspect Stored DOCX & Detect Blank Fields"}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-[11px]"
+                      disabled={inspectingStored}
+                      onClick={() => void handleInspectStoredTemplate()}
+                    >
+                      <RefreshCw
+                        className={`mr-1 size-3 ${inspectingStored ? "animate-spin" : ""}`}
+                      />
+                      {inspectingStored ? "Inspecting..." : "Review Document Fields"}
+                    </Button>
+                    {fieldMappings.some((m) => m.enabled) ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={convertingTemplate}
+                        className="h-7 text-[11px]"
+                        onClick={() => void handleConvertStoredTemplate()}
+                      >
+                        {convertingTemplate ? "Converting..." : "Convert to Reusable Template"}
+                      </Button>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
+
+              {hardcodedCandidates.length > 0 ? (
+                <p className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200">
+                  Detected {hardcodedCandidates.length} hardcoded value(s) inside this Word file. Verify each mapped field below and click{" "}
+                  <strong>Convert to Reusable Template</strong> to generate a clean placeholder version (v
+                  {(activeTemplate?.version ?? 1) + 1}) while preserving logos, signatures, and audit history.
+                </p>
+              ) : null}
 
               {fieldMappings.length > 0 ? (
                 <div className="space-y-1.5 rounded border border-border bg-background p-2.5">
@@ -1204,11 +1571,11 @@ export function CustomTemplatesWorkspace({
                   </p>
                   <div className="grid gap-1.5 sm:grid-cols-2">
                     {fieldMappings.map((rule) => (
-                      <label
+                      <div
                         key={rule.id}
-                        className="flex cursor-pointer items-center justify-between gap-2 rounded border border-border/60 px-2 py-1 text-[11px]"
+                        className="flex items-center justify-between gap-2 rounded border border-border/60 px-2 py-1 text-[11px]"
                       >
-                        <span className="flex items-center gap-1.5 min-w-0">
+                        <label className="flex cursor-pointer items-center gap-1.5 min-w-0">
                           <Checkbox
                             checked={rule.enabled}
                             disabled={!canManage}
@@ -1220,12 +1587,40 @@ export function CustomTemplatesWorkspace({
                               )
                             }
                           />
-                          <span className="truncate">{rule.label}</span>
-                        </span>
-                        <code className="shrink-0 text-[10px] text-primary">
-                          {`{{${rule.placeholder}}}`}
-                        </code>
-                      </label>
+                          <span className="truncate" title={rule.label}>
+                            {rule.label}
+                          </span>
+                        </label>
+                        {rule.strategy === "exact_text_in_paragraph" && canManage ? (
+                          <select
+                            aria-label={`Target placeholder for ${rule.label}`}
+                            value={rule.placeholder}
+                            onChange={(e) =>
+                              setFieldMappings((prev) =>
+                                prev.map((m) =>
+                                  m.id === rule.id
+                                    ? {
+                                        ...m,
+                                        placeholder: e.target.value as CustomTemplatePlaceholderKey,
+                                      }
+                                    : m,
+                                ),
+                              )
+                            }
+                            className="h-6 shrink-0 rounded border border-input bg-background px-1 font-mono text-[10px] text-primary"
+                          >
+                            {CUSTOM_TEMPLATE_PLACEHOLDERS.map((ph) => (
+                              <option key={ph} value={ph}>
+                                {`{{${ph}}}`}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <code className="shrink-0 text-[10px] text-primary">
+                            {`{{${rule.placeholder}}}`}
+                          </code>
+                        )}
+                      </div>
                     ))}
                   </div>
                 </div>
@@ -1274,7 +1669,7 @@ export function CustomTemplatesWorkspace({
                   <Button
                     type="button"
                     size="sm"
-                    disabled={saving}
+                    disabled={saving || isApproveBlocked}
                     onClick={() => void handleSaveTemplate("approved")}
                   >
                     <ShieldCheck className="mr-1.5 size-3.5" />
@@ -1346,11 +1741,11 @@ export function CustomTemplatesWorkspace({
                       <tr className="border-b border-border bg-muted/50 text-[11px] text-muted-foreground">
                         <th className="px-2 py-2">Employee &amp; ID</th>
                         <th className="px-2 py-2">Email Type &amp; Target</th>
-                        <th className="px-2 py-2">Issue Date</th>
-                        <th className="px-2 py-2">Joining Date</th>
-                        <th className="px-2 py-2">Last Working</th>
-                        <th className="px-2 py-2">Relieving Date</th>
-                        <th className="px-2 py-2">Designation</th>
+                        {editableOfferColumns.map((colKey) => (
+                          <th key={colKey} className="px-2 py-2 whitespace-nowrap">
+                            {formatPlaceholderColumnLabel(colKey)}
+                          </th>
+                        ))}
                         <th className="px-2 py-2">Document Preview</th>
                         <th className="px-2 py-2">Validation Status</th>
                       </tr>
@@ -1360,6 +1755,7 @@ export function CustomTemplatesWorkspace({
                         const override =
                           perRecipientOverrides[recipient.recordId] ?? defaultEmailMode;
                         const vars = evalRes.resolvedVariables;
+                        const rowOverrides = perRecipientFieldOverrides[recipient.recordId] ?? {};
                         return (
                           <tr key={recipient.recordId} className="align-top">
                             <td className="px-2 py-2">
@@ -1399,21 +1795,47 @@ export function CustomTemplatesWorkspace({
                                 </span>
                               </div>
                             </td>
-                            <td className="px-2 py-2 font-mono text-[11px]">
-                              {vars["issue_date"] || <span className="text-destructive">Missing</span>}
-                            </td>
-                            <td className="px-2 py-2 font-mono text-[11px]">
-                              {vars["joining_date"] || <span className="text-destructive">Missing</span>}
-                            </td>
-                            <td className="px-2 py-2 font-mono text-[11px]">
-                              {vars["last_working_date"] || <span className="text-destructive">Missing</span>}
-                            </td>
-                            <td className="px-2 py-2 font-mono text-[11px]">
-                              {vars["relieving_date"] || <span className="text-destructive">Missing</span>}
-                            </td>
-                            <td className="px-2 py-2 text-[11px]">
-                              {vars["designation"] || <span className="text-destructive">Missing</span>}
-                            </td>
+                            {editableOfferColumns.map((colKey) => {
+                              const currentVal =
+                                rowOverrides[colKey] !== undefined
+                                  ? rowOverrides[colKey]
+                                  : (vars[colKey] ?? "");
+                              const isRequiredMissing =
+                                !currentVal.trim() &&
+                                evalRes.missingPlaceholders.includes(colKey);
+                              return (
+                                <td key={colKey} className="px-2 py-2 min-w-[130px]">
+                                  <Input
+                                    aria-label={`${formatPlaceholderColumnLabel(colKey)} for ${recipient.fullName}`}
+                                    value={currentVal}
+                                    disabled={!canManage}
+                                    placeholder={
+                                      colKey === "stipend"
+                                        ? "e.g. ₹10,000 per month"
+                                        : colKey === "joining_date"
+                                          ? "e.g. 21 May 2026"
+                                          : `Enter ${formatPlaceholderColumnLabel(colKey)}`
+                                    }
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setPerRecipientFieldOverrides((prev) => ({
+                                        ...prev,
+                                        [recipient.recordId]: {
+                                          ...(prev[recipient.recordId] ?? {}),
+                                          [colKey]: val,
+                                        },
+                                      }));
+                                    }}
+                                    className={`h-7 text-[11px] font-mono ${
+                                      isRequiredMissing ? "border-destructive bg-destructive/5" : ""
+                                    }`}
+                                  />
+                                  {isRequiredMissing ? (
+                                    <span className="text-[9px] text-destructive">Required</span>
+                                  ) : null}
+                                </td>
+                              );
+                            })}
                             <td className="px-2 py-2">
                               <Button
                                 type="button"
@@ -1533,9 +1955,16 @@ export function CustomTemplatesWorkspace({
                           className="text-[10px]"
                         >
                           {previewResult.isVerifiedClean
-                            ? "Verified Populated"
-                            : "Blocked — Missing / Unfilled Fields"}
+                            ? `Verified Personalized (${previewResult.replacedPlaceholders.length} field(s))`
+                            : previewResult.noReplacementsApplied
+                              ? "Blocked — 0 Document Fields Replaced"
+                              : "Blocked — Missing / Unfilled / Leaked Fields"}
                         </Badge>
+                        {previewResult.attachmentSha256 ? (
+                          <code className="text-[10px] text-muted-foreground">
+                            SHA-256: {previewResult.attachmentSha256.slice(0, 12)}…
+                          </code>
+                        ) : null}
                       </div>
                       {previewResult.personalizedAttachmentBase64 &&
                       previewResult.resolvedAttachmentFilename ? (
@@ -1560,6 +1989,21 @@ export function CustomTemplatesWorkspace({
                       ) : null}
                     </div>
 
+                    {Object.keys(previewResult.replacedValues).length > 0 ? (
+                      <div className="rounded border border-border bg-muted/20 p-2.5 space-y-1">
+                        <p className="font-semibold text-[11px] text-foreground">
+                          Resolved Document Fields:
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {Object.entries(previewResult.replacedValues).map(([k, v]) => (
+                            <Badge key={k} variant="outline" className="font-mono text-[10px]">
+                              {k}: {k === "stipend" || k === "salary_ctc" ? v : v}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+
                     {previewResult.pdfWarning ? (
                       <div className="flex items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-200">
                         <AlertTriangle className="size-4 shrink-0" />
@@ -1569,10 +2013,22 @@ export function CustomTemplatesWorkspace({
 
                     {previewResult.missingPlaceholders.length > 0 ||
                     previewResult.unresolvedPlaceholders.length > 0 ||
-                    previewResult.remainingBlankFields.length > 0 ? (
+                    previewResult.remainingBlankFields.length > 0 ||
+                    previewResult.noReplacementsApplied ||
+                    previewResult.leakedLiterals.length > 0 ? (
                       <div className="flex items-start gap-2 rounded border border-destructive/40 bg-destructive/10 p-2.5 text-destructive">
                         <XCircle className="mt-0.5 size-4 shrink-0" />
                         <div className="space-y-0.5">
+                          {previewResult.noReplacementsApplied ? (
+                            <p>
+                              Zero document placeholders were replaced. This attachment would contain unpersonalized template text.
+                            </p>
+                          ) : null}
+                          {previewResult.leakedLiterals.length > 0 ? (
+                            <p>
+                              Privacy leak blocked: document contains another employee&apos;s details ({previewResult.leakedLiterals.join(", ")}).
+                            </p>
+                          ) : null}
                           {previewResult.missingPlaceholders.length > 0 ? (
                             <p>
                               Missing employee values:{" "}
@@ -1933,16 +2389,23 @@ export function CustomTemplatesWorkspace({
           ) : (
             <div className="space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-border p-2.5">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {docModal.isVerifiedClean && docModal.missingPlaceholders.length === 0 ? (
                     <Badge variant="success" className="text-[10px]">
-                      Verified: Zero Unresolved Placeholders
+                      Verified: {Object.keys(docModal.replacedValues).length} Document Field(s) Populated
                     </Badge>
                   ) : (
                     <Badge variant="destructive" className="text-[10px]">
-                      Blocked: Incomplete / Unfilled Fields
+                      {docModal.noReplacementsApplied
+                        ? "Blocked: 0 Document Fields Replaced"
+                        : "Blocked: Incomplete / Unfilled / Leaked Fields"}
                     </Badge>
                   )}
+                  {docModal.attachmentSha256 ? (
+                    <code className="text-[10px] text-muted-foreground">
+                      SHA-256: {docModal.attachmentSha256.slice(0, 12)}…
+                    </code>
+                  ) : null}
                 </div>
                 {docModal.base64Data ? (
                   <Button
@@ -1962,9 +2425,34 @@ export function CustomTemplatesWorkspace({
                 ) : null}
               </div>
 
+              {Object.keys(docModal.replacedValues).length > 0 ? (
+                <div className="rounded border border-border bg-muted/20 p-2.5 space-y-1">
+                  <p className="font-semibold text-[11px] text-foreground">
+                    Resolved Document Fields for {docModal.recipientName}:
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(docModal.replacedValues).map(([k, v]) => (
+                      <Badge key={k} variant="outline" className="font-mono text-[10px]">
+                        {k}: {v}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
               {docModal.missingPlaceholders.length > 0 ||
-              docModal.remainingBlankFields.length > 0 ? (
+              docModal.remainingBlankFields.length > 0 ||
+              docModal.noReplacementsApplied ||
+              docModal.leakedLiterals.length > 0 ? (
                 <div className="rounded border border-destructive/40 bg-destructive/10 p-2.5 text-destructive space-y-1">
+                  {docModal.noReplacementsApplied ? (
+                    <p>Zero document fields were replaced inside the Word attachment.</p>
+                  ) : null}
+                  {docModal.leakedLiterals.length > 0 ? (
+                    <p>
+                      Privacy leak detected: generated attachment contains {docModal.leakedLiterals.join(", ")}.
+                    </p>
+                  ) : null}
                   {docModal.missingPlaceholders.length > 0 ? (
                     <p>
                       Missing employee values:{" "}

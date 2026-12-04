@@ -1,5 +1,6 @@
 export const CUSTOM_TEMPLATE_PLACEHOLDERS = [
   "issue_date",
+  "letter_date",
   "employee_name",
   "employee_id",
   "designation",
@@ -12,11 +13,46 @@ export const CUSTOM_TEMPLATE_PLACEHOLDERS = [
   "work_type",
   "employment_category",
   "company_name",
+  "department",
+  "work_location",
+  "reporting_manager",
+  "stipend",
+  "salary_ctc",
+  "internship_start_date",
+  "internship_end_date",
+  "probation_period",
 ] as const;
 
 export type CustomTemplatePlaceholderKey = (typeof CUSTOM_TEMPLATE_PLACEHOLDERS)[number];
 
+export const CONFIDENTIAL_COMPENSATION_PLACEHOLDERS = [
+  "stipend",
+  "salary_ctc",
+] as const satisfies readonly CustomTemplatePlaceholderKey[];
+
+export const PER_RECIPIENT_EDITABLE_PLACEHOLDERS = [
+  "letter_date",
+  "issue_date",
+  "joining_date",
+  "designation",
+  "stipend",
+  "salary_ctc",
+  "work_location",
+  "department",
+  "reporting_manager",
+  "internship_start_date",
+  "internship_end_date",
+  "probation_period",
+] as const satisfies readonly CustomTemplatePlaceholderKey[];
+
 export type CustomDocumentMode = "static" | "personalized";
+
+export type CustomDocumentHealthStatus =
+  | "personalized_valid"
+  | "static"
+  | "missing_required_fields"
+  | "requires_field_mapping"
+  | "blocked";
 
 export type CustomRecipientValidationStatus =
   | "ready"
@@ -32,6 +68,7 @@ export interface DocxFieldMappingRule {
   label: string;
   paragraphIndex: number;
   anchorSnippet: string;
+  sourceLiteral?: string | undefined;
   strategy:
     | "date_line"
     | "dear_line"
@@ -39,8 +76,19 @@ export interface DocxFieldMappingRule {
     | "designation_in_cert"
     | "joining_date_in_cert"
     | "last_working_date_in_cert"
-    | "relieving_effective_line";
+    | "relieving_effective_line"
+    | "exact_text_in_paragraph";
   enabled: boolean;
+}
+
+export interface DetectedHardcodedFieldCandidate {
+  id: string;
+  paragraphIndex: number;
+  paragraphPreview: string;
+  detectedText: string;
+  suggestedPlaceholder: CustomTemplatePlaceholderKey;
+  category: "name" | "date" | "compensation" | "designation";
+  reason: string;
 }
 
 export const STATIC_PDF_WARNING_MESSAGE =
@@ -129,6 +177,10 @@ export interface EmailCenterRecipientItem {
   lastWorkingDate: string | null;
   relievingEffectiveDate: string | null;
   legalEmployer: string | null;
+  workLocation?: string | null | undefined;
+  reportingManagerName?: string | null | undefined;
+  internshipStartDate?: string | null | undefined;
+  internshipEndDate?: string | null | undefined;
   workEmail: string | null;
   personalEmail: string | null;
   workEmailAvailable: boolean;
@@ -202,6 +254,8 @@ export interface CustomEmailTemplateRecord {
   fieldMappings: DocxFieldMappingRule[];
   requiresRelievingApproval: boolean;
   detectedPlaceholders: string[];
+  documentPlaceholders?: string[] | undefined;
+  forbiddenSourceLiterals?: string[] | undefined;
   recipientType: CustomTemplateRecipientType;
   defaultEmailMode: RecipientEmailMode;
   senderDisplay: string;
@@ -227,6 +281,8 @@ export interface CustomEmailTemplateVersionRecord {
   documentMode: CustomDocumentMode;
   fieldMappings: DocxFieldMappingRule[];
   detectedPlaceholders: string[];
+  documentPlaceholders?: string[] | undefined;
+  forbiddenSourceLiterals?: string[] | undefined;
   status: string;
   changedBy: string | null;
   createdAt: string;
@@ -286,6 +342,8 @@ export interface EmailDispatchItemRecord {
   providerMessageId: string | null;
   smtpResponse: string | null;
   errorMessage: string | null;
+  templateVersion?: number | null | undefined;
+  attachmentSha256?: string | null | undefined;
   sentAt: string | null;
   createdAt: string;
 }

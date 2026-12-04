@@ -1,3 +1,4 @@
+
 // Pure isomorphic helpers for Custom Email Templates (DOCX/PDF parsing, placeholder resolution),
 // Employee Records recipient email selection, relieving eligibility validation, ZIP bundling, and RBAC.
 // ZERO `.server` imports — safe in both Vitest/client UI and server functions.
@@ -6,12 +7,16 @@ import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { PDFDocument } from "pdf-lib";
 import { formatLetterDate } from "../relieving/types";
 import {
+  CONFIDENTIAL_COMPENSATION_PLACEHOLDERS,
   CUSTOM_TEMPLATE_MAX_BYTES,
   CUSTOM_TEMPLATE_PLACEHOLDERS,
   STATIC_PDF_WARNING_MESSAGE,
+  type CustomDocumentHealthStatus,
   type CustomDocumentMode,
   type CustomEmailTemplateRecord,
   type CustomRecipientValidationStatus,
+  type CustomTemplatePlaceholderKey,
+  type DetectedHardcodedFieldCandidate,
   type DocxFieldMappingRule,
   type EmailCenterAccessPolicy,
   type EmailCenterRecipientItem,
@@ -142,6 +147,56 @@ export function isRelievingStyleCustomTemplate(input: {
   return /reliev|experience\s+letter|effective\s+close\s+of\s+business/.test(hay);
 }
 
+/**
+ * Classifies official employee-specific letters (offer, appointment, relieving,
+ * experience, appraisal/revision) that MUST NEVER be sent as unpersonalized static files.
+ */
+export function isEmployeeSpecificLetterTemplate(input: {
+  templateName?: string | null | undefined;
+  attachmentFilename?: string | null | undefined;
+  purposeCategory?: string | null | undefined;
+  description?: string | null | undefined;
+  requiresRelievingApproval?: boolean | null | undefined;
+}): boolean {
+  if (isRelievingStyleCustomTemplate({
+    templateName: input.templateName,
+    attachmentFilename: input.attachmentFilename,
+    purposeCategory: input.purposeCategory,
+    requiresRelievingApproval: Boolean(input.requiresRelievingApproval),
+  })) {
+    return true;
+  }
+  const hay = [
+    input.templateName ?? "",
+    input.attachmentFilename ?? "",
+    input.purposeCategory ?? "",
+    input.description ?? "",
+  ]
+    .join(" ")
+    .toLowerCase();
+  return /\b(offer|appointment|confirmation|appraisal|increment|revision|promotion|stipend|salary|compensation)\b/.test(
+    hay,
+  );
+}
+
+/**
+ * Redacts confidential compensation fields (stipend, salary_ctc) before writing audit or SMTP logs.
+ */
+export function redactConfidentialVariablesForLog(
+  variables: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const confidentialSet = new Set<string>(CONFIDENTIAL_COMPENSATION_PLACEHOLDERS);
+  for (const [k, v] of Object.entries(variables)) {
+    if (confidentialSet.has(k) && String(v ?? "").trim().length > 0) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export function isValidSingleEmail(email: string | null | undefined): boolean {
   const cleaned = String(email ?? "").trim();
   if (!cleaned || CONTROL_CHARS_RE.test(cleaned)) return false;
@@ -223,15 +278,15 @@ export function resolveEmailCenterAccessPolicy(
 
 export type UploadedTemplateValidationResult =
   | {
-      valid: true;
-      format: "docx" | "pdf";
-      normalizedMime: string;
-      safeFileName: string;
-    }
+    valid: true;
+    format: "docx" | "pdf";
+    normalizedMime: string;
+    safeFileName: string;
+  }
   | {
-      valid: false;
-      error: string;
-    };
+    valid: false;
+    error: string;
+  };
 
 /**
  * Validates custom uploaded DOCX / PDF files using extension, MIME type, size limit,
@@ -424,13 +479,43 @@ function computeParagraphMappingSplices(
       );
       if (m && m.index !== undefined) {
         const slotStart = m.index + m[1]!.length;
-        const slotEnd = slotStart + m[2]!.length;
         const trailingPunct = m[3] ?? ".";
         splices.push({
           start: slotStart,
           end: concatText.length,
           replacement: ` ${token}${trailingPunct || "."}`,
         });
+      }
+    } else if (rule.strategy === "exact_text_in_paragraph") {
+      const literal = (rule.sourceLiteral ?? "").trim();
+      if (literal) {
+        let searchFrom = 0;
+        let idx = concatText.indexOf(literal, searchFrom);
+        if (idx === -1) {
+          // Fallback case-insensitive search if casing in run differs slightly
+          const lowerConcat = concatText.toLowerCase();
+          const lowerLit = literal.toLowerCase();
+          let ci = lowerConcat.indexOf(lowerLit, searchFrom);
+          while (ci !== -1) {
+            splices.push({
+              start: ci,
+              end: ci + literal.length,
+              replacement: token,
+            });
+            searchFrom = ci + literal.length;
+            ci = lowerConcat.indexOf(lowerLit, searchFrom);
+          }
+        } else {
+          while (idx !== -1) {
+            splices.push({
+              start: idx,
+              end: idx + literal.length,
+              replacement: token,
+            });
+            searchFrom = idx + literal.length;
+            idx = concatText.indexOf(literal, searchFrom);
+          }
+        }
       }
     }
   }
@@ -448,6 +533,93 @@ function computeParagraphMappingSplices(
   return clean;
 }
 
+function normalizeMergeFieldName(instrText: string): string | null {
+  const m = /\bMERGEFIELD\s+(?:"([^"]+)"|([A-Za-z0-9_.\-]+))/i.exec(
+    decodeXmlEntities(instrText).trim(),
+  );
+  const rawName = m?.[1] ?? m?.[2];
+  if (!rawName) return null;
+  const cleaned = rawName
+    .trim()
+    .toLowerCase()
+    .replace(/[\s.-]+/g, "_")
+    .replace(/[^a-z0-9_]/g, "");
+  return cleaned || null;
+}
+
+/**
+ * Normalizes Word `<w:fldSimple w:instr="MERGEFIELD ...">` and complex `<w:fldChar>`/`<w:instrText>`
+ * mail-merge fields into explicit `{{field}}` tokens inside their display `<w:t>` runs so
+ * downstream split-run detection and substitution treat them identically while keeping `<w:rPr>`.
+ */
+function normalizeWordMergeFieldsInParagraph(pBlock: string): string {
+  let next = pBlock;
+
+  // 1. Simple Word fields: <w:fldSimple w:instr="MERGEFIELD employee_name ..."><w:r>...<w:t>...</w:t></w:r></w:fldSimple>
+  next = next.replace(
+    /<w:fldSimple\b([^>]*)>([\s\S]*?)<\/w:fldSimple>/gi,
+    (full, attrs: string, inner: string) => {
+      const instrMatch = /\bw:instr\s*=\s*"([^"]*)"/i.exec(attrs);
+      const fieldKey = instrMatch?.[1] ? normalizeMergeFieldName(instrMatch[1]) : null;
+      if (!fieldKey) return full;
+      let replacedFirst = false;
+      const updatedInner = inner.replace(
+        /<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g,
+        (tFull) => {
+          const openEnd = tFull.indexOf(">") + 1;
+          const openTag = tFull.slice(0, openEnd);
+          if (!replacedFirst) {
+            replacedFirst = true;
+            return `${openTag}{{${fieldKey}}}</w:t>`;
+          }
+          return `${openTag}</w:t>`;
+        },
+      );
+      return `<w:fldSimple${attrs}>${updatedInner}</w:fldSimple>`;
+    },
+  );
+
+  // 2. Complex Word fields: single-run begin -> instrText(MERGEFIELD ...) -> single-run separate -> display runs -> single-run end
+  const complexFieldRe =
+    /(<w:r\b[^>]*>(?:(?!<\/w:r>)[\s\S])*?<w:fldChar\b[^>]*w:fldCharType="begin"[^>]*\/?>(?:(?!<\/w:r>)[\s\S])*?<\/w:r>)([\s\S]*?)(<w:r\b[^>]*>(?:(?!<\/w:r>)[\s\S])*?<w:fldChar\b[^>]*w:fldCharType="end"[^>]*\/?>(?:(?!<\/w:r>)[\s\S])*?<\/w:r>)/gi;
+
+  next = next.replace(complexFieldRe, (full, beginRun: string, middle: string, endRun: string) => {
+    const instrParts: string[] = [];
+    const instrRe = /<w:instrText(?:\s+[^>]*)?>([\s\S]*?)<\/w:instrText>/gi;
+    let im: RegExpExecArray | null;
+    while ((im = instrRe.exec(middle)) !== null) {
+      instrParts.push(im[1] ?? "");
+    }
+    const fieldKey = normalizeMergeFieldName(instrParts.join(" "));
+    if (!fieldKey) return full;
+
+    const sepMatch =
+      /<w:r\b[^>]*>(?:(?!<\/w:r>)[\s\S])*?<w:fldChar\b[^>]*w:fldCharType="separate"[^>]*\/?>(?:(?!<\/w:r>)[\s\S])*?<\/w:r>/i.exec(
+        middle,
+      );
+    if (!sepMatch || sepMatch.index === undefined) return full;
+
+    const beforeSep = middle.slice(0, sepMatch.index + sepMatch[0].length);
+    const displayPart = middle.slice(sepMatch.index + sepMatch[0].length);
+    let replacedDisplay = false;
+    const updatedDisplay = displayPart.replace(
+      /<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g,
+      (tFull) => {
+        const openEnd = tFull.indexOf(">") + 1;
+        const openTag = tFull.slice(0, openEnd);
+        if (!replacedDisplay) {
+          replacedDisplay = true;
+          return `${openTag}{{${fieldKey}}}</w:t>`;
+        }
+        return `${openTag}</w:t>`;
+      },
+    );
+    return `${beginRun}${beforeSep}${updatedDisplay}${endRun}`;
+  });
+
+  return next;
+}
+
 /**
  * Extracts coalesced paragraph text and applies optional field-mapping + placeholder replacements
  * inside a WordprocessingML XML file while preserving split `<w:t>` runs and `<w:rPr>` formatting.
@@ -461,20 +633,24 @@ function transformWordXmlParagraphs(
   paragraphs: string[];
   detectedPlaceholders: string[];
   replacedPlaceholders: string[];
+  replacedValues: Record<string, string>;
   missingPlaceholders: string[];
   unresolvedPlaceholders: string[];
 } {
   const paragraphs: string[] = [];
   const detectedSet = new Set<string>();
   const replacedSet = new Set<string>();
+  const replacedValues: Record<string, string> = {};
   const missingSet = new Set<string>();
   const unresolvedSet = new Set<string>();
 
   const pRegex = /<w:p\b[^>]*>[\s\S]*?<\/w:p>/g;
   let paragraphIndex = -1;
 
-  const updatedXml = xmlText.replace(pRegex, (pBlock) => {
+  const updatedXml = xmlText.replace(pRegex, (rawPBlock) => {
     paragraphIndex++;
+    const pBlock = normalizeWordMergeFieldsInParagraph(rawPBlock);
+    const mergeFieldNormalized = pBlock !== rawPBlock;
     interface WtSpan {
       fullStart: number;
       fullEnd: number;
@@ -597,6 +773,7 @@ function transformWordXmlParagraphs(
           unresolvedSet.add(key);
         } else {
           replacedSet.add(key);
+          replacedValues[key] = val;
           matches.push({
             start: pm.index,
             end: pm.index + pm[0].length,
@@ -649,7 +826,7 @@ function transformWordXmlParagraphs(
       }
     }
 
-    if (mappingSplices.length === 0 && (!variables || matches.length === 0)) {
+    if (mappingSplices.length === 0 && (!variables || matches.length === 0) && !mergeFieldNormalized) {
       return pBlock;
     }
 
@@ -677,6 +854,7 @@ function transformWordXmlParagraphs(
     paragraphs,
     detectedPlaceholders: [...detectedSet],
     replacedPlaceholders: [...replacedSet],
+    replacedValues,
     missingPlaceholders: [...missingSet],
     unresolvedPlaceholders: [...unresolvedSet],
   };
@@ -872,6 +1050,286 @@ export function detectRemainingBlankFieldsInParagraphs(paragraphs: string[]): st
   return remaining;
 }
 
+export interface HardcodedFieldDetectionResult {
+  candidates: DetectedHardcodedFieldCandidate[];
+  hasLikelyHardcodedPii: boolean;
+}
+
+const GENERIC_SALUTATION_WORDS = new Set([
+  "candidate",
+  "employee",
+  "team",
+  "all",
+  "sir",
+  "madam",
+  "sir/madam",
+  "concerned",
+  "recipient",
+  "member",
+  "intern",
+  "associate",
+]);
+
+function scrubXmlForbiddenLiterals(xmlText: string, literals: readonly string[]): string {
+  let out = xmlText;
+  for (const lit of literals) {
+    const clean = lit.trim();
+    if (clean.length < 3) continue;
+    const escapedRe = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(escapedRe, "gi"), "");
+  }
+  return out;
+}
+
+/**
+ * Inspects a Word document to identify potential hardcoded employee-specific values
+ * (salutation names, concrete dates, stipend/compensation, designations) for explicit HR review.
+ * Never alters the document automatically.
+ */
+export function detectStaticOfferOrHardcodedFieldsInDocx(
+  bytes: Uint8Array,
+): HardcodedFieldDetectionResult {
+  let entries: Record<string, Uint8Array>;
+  try {
+    entries = unzipSync(bytes);
+  } catch {
+    return { candidates: [], hasLikelyHardcodedPii: false };
+  }
+
+  const docEntry = entries["word/document.xml"];
+  if (!docEntry) {
+    return { candidates: [], hasLikelyHardcodedPii: false };
+  }
+
+  const rawParagraphs = readRawWordParagraphs(strFromU8(docEntry));
+  const candidates: DetectedHardcodedFieldCandidate[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushCandidate = (cand: DetectedHardcodedFieldCandidate) => {
+    const dedupeKey = `${cand.paragraphIndex}:${cand.suggestedPlaceholder}:${cand.detectedText.toLowerCase()}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    candidates.push(cand);
+  };
+
+  for (let idx = 0; idx < rawParagraphs.length; idx++) {
+    const raw = rawParagraphs[idx] ?? "";
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    // 1. Hardcoded salutation / recipient name
+    if (!trimmed.includes("{{employee_name}}")) {
+      const dearMatch = /^(?:Dear|To)\s*[,:]?\s+([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,4})\s*[,]?\s*$/.exec(
+        trimmed,
+      );
+      if (dearMatch?.[1]) {
+        const candidateName = dearMatch[1].trim();
+        if (!GENERIC_SALUTATION_WORDS.has(candidateName.toLowerCase())) {
+          pushCandidate({
+            id: `hc-name-${idx}`,
+            paragraphIndex: idx,
+            paragraphPreview: trimmed.slice(0, 120),
+            detectedText: candidateName,
+            suggestedPlaceholder: "employee_name",
+            category: "name",
+            reason: "Hardcoded salutation / recipient name detected.",
+          });
+        }
+      }
+
+      const labeledNameMatch =
+        /^(?:Employee(?:\s+Name)?|Candidate(?:\s+Name)?|Name)\s*:\s*([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,4})\s*$/i.exec(
+          trimmed,
+        );
+      if (labeledNameMatch?.[1]) {
+        const candidateName = labeledNameMatch[1].trim();
+        if (!GENERIC_SALUTATION_WORDS.has(candidateName.toLowerCase())) {
+          pushCandidate({
+            id: `hc-lbl-name-${idx}`,
+            paragraphIndex: idx,
+            paragraphPreview: trimmed.slice(0, 120),
+            detectedText: candidateName,
+            suggestedPlaceholder: "employee_name",
+            category: "name",
+            reason: "Hardcoded employee/candidate name label detected.",
+          });
+        }
+      }
+    }
+
+    // 2. Concrete dates (e.g., "21 May 2026", "21-05-2026", "2026-05-21")
+    // Include adjacent table-cell / preceding label paragraph so 2-column "Joining Date | 21 May 2026" tables classify accurately.
+    const prevTrimmed = idx > 0 ? (rawParagraphs[idx - 1] ?? "").trim() : "";
+    const contextLower = `${prevTrimmed} ${trimmed}`.toLowerCase();
+
+    const dateRe =
+      /\b(?:\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{4}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}-\d{2}-\d{2})\b/gi;
+    let dm: RegExpExecArray | null;
+    while ((dm = dateRe.exec(trimmed)) !== null) {
+      const literalDate = dm[0];
+      const isJoining = /\b(join|joining|commenc|start\s+date|effective\s+from|w\.?e\.?f|doj)\b/.test(
+        contextLower,
+      );
+      const isRelieving = /\b(last\s+working|reliev|close\s+of\s+business)\b/.test(contextLower);
+      const suggested: CustomTemplatePlaceholderKey = isRelieving
+        ? "relieving_date"
+        : isJoining
+          ? "joining_date"
+          : "letter_date";
+      if (!trimmed.includes(`{{${suggested}}}`)) {
+        pushCandidate({
+          id: `hc-date-${idx}-${dm.index}`,
+          paragraphIndex: idx,
+          paragraphPreview: trimmed.slice(0, 120),
+          detectedText: literalDate,
+          suggestedPlaceholder: suggested,
+          category: "date",
+          reason: isJoining
+            ? "Hardcoded joining / start date detected."
+            : isRelieving
+              ? "Hardcoded relieving date detected."
+              : "Hardcoded letter date detected.",
+        });
+      }
+    }
+
+    // 3. Hardcoded compensation / stipend literals (₹10,000 per month, Rs. 25,000, INR 6,00,000 LPA)
+    const compRe =
+      /(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d{1,2})?(?:\s*(?:\/-|per\s+month|\/\s*month|p\.m\.|per\s+annum|p\.a\.|LPA|CTC))?/gi;
+    let cm: RegExpExecArray | null;
+    while ((cm = compRe.exec(trimmed)) !== null) {
+      const literalComp = cm[0].trim();
+      const isStipend =
+        contextLower.includes("stipend") ||
+        contextLower.includes("intern") ||
+        /per\s+month|\/\s*month|p\.m\./i.test(literalComp);
+      const suggested: CustomTemplatePlaceholderKey = isStipend ? "stipend" : "salary_ctc";
+      if (!trimmed.includes(`{{${suggested}}}`)) {
+        pushCandidate({
+          id: `hc-comp-${idx}-${cm.index}`,
+          paragraphIndex: idx,
+          paragraphPreview: trimmed.slice(0, 120),
+          detectedText: literalComp,
+          suggestedPlaceholder: suggested,
+          category: "compensation",
+          reason: isStipend
+            ? "Hardcoded stipend amount detected."
+            : "Hardcoded salary/CTC compensation detected.",
+        });
+      }
+    }
+
+    // 4. Hardcoded designation lines
+    if (!trimmed.includes("{{designation}}")) {
+      const desigLabeled =
+        /^(?:Designation|Position|Role|Title)\s*:\s*([A-Za-z0-9\s–—\-&/()]{3,80})$/i.exec(trimmed);
+      if (desigLabeled?.[1]) {
+        pushCandidate({
+          id: `hc-desig-${idx}`,
+          paragraphIndex: idx,
+          paragraphPreview: trimmed.slice(0, 120),
+          detectedText: desigLabeled[1].trim(),
+          suggestedPlaceholder: "designation",
+          category: "designation",
+          reason: "Hardcoded designation field detected.",
+        });
+      } else {
+        const inlineRole =
+          /\b(?:as\s+an?|position\s+of)\s+([A-Z][A-Za-z0-9\s–—\-&/]{2,70}?(?:Intern|Analyst|Engineer|Associate|Manager|Developer|Trainer|Coordinator|Lead))\b/.exec(
+            trimmed,
+          );
+        if (inlineRole?.[1]) {
+          pushCandidate({
+            id: `hc-role-${idx}`,
+            paragraphIndex: idx,
+            paragraphPreview: trimmed.slice(0, 120),
+            detectedText: inlineRole[1].trim(),
+            suggestedPlaceholder: "designation",
+            category: "designation",
+            reason: "Hardcoded role/designation phrase detected.",
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    candidates,
+    hasLikelyHardcodedPii: candidates.some(
+      (c) => c.category === "name" || c.category === "compensation" || c.category === "date",
+    ),
+  };
+}
+
+/**
+ * Controlled static-to-template DOCX converter:
+ * Applies ONLY HR-confirmed field mapping rules in-place into `word/document.xml` to emit clean
+ * `{{placeholder}}` tokens while preserving 100% of letterhead, logos, signature, stamp, styles,
+ * tables, margins, headers, and footers. Also records source employee literals to block future leaks.
+ */
+export function convertStaticDocxToPlaceholderTemplate(
+  bytes: Uint8Array,
+  mappings: DocxFieldMappingRule[],
+): {
+  buffer: Uint8Array;
+  insertedPlaceholders: string[];
+  forbiddenSourceLiterals: string[];
+  previewParagraphs: string[];
+} {
+  const enabledMappings = mappings.filter((m) => m.enabled);
+  if (enabledMappings.length === 0) {
+    throw new Error("Select and map at least one document field before converting to a reusable template.");
+  }
+
+  const freshBytes = new Uint8Array(bytes);
+  const entries = unzipSync(freshBytes);
+  const outEntries: Record<string, Uint8Array> = {};
+
+  const docContent = entries["word/document.xml"];
+  if (!docContent) {
+    throw new Error("Uploaded DOCX archive is missing word/document.xml.");
+  }
+
+  const forbiddenSet = new Set<string>();
+  for (const m of enabledMappings) {
+    if (m.placeholder === "employee_name" && m.sourceLiteral && m.sourceLiteral.trim().length >= 3) {
+      forbiddenSet.add(m.sourceLiteral.trim());
+    }
+  }
+  const forbiddenSourceLiterals = [...forbiddenSet];
+
+  let previewParagraphs: string[] = [];
+  const insertedSet = new Set<string>();
+
+  for (const [name, content] of Object.entries(entries)) {
+    if (name === "word/document.xml") {
+      const res = transformWordXmlParagraphs(strFromU8(content), undefined, enabledMappings);
+      for (const p of res.detectedPlaceholders) insertedSet.add(p);
+      previewParagraphs = res.paragraphs;
+      outEntries[name] = strToU8(res.updatedXml);
+    } else if (name === "docProps/core.xml" && forbiddenSourceLiterals.length > 0) {
+      outEntries[name] = strToU8(scrubXmlForbiddenLiterals(strFromU8(content), forbiddenSourceLiterals));
+    } else {
+      outEntries[name] = content;
+    }
+  }
+
+  for (const m of enabledMappings) {
+    insertedSet.add(m.placeholder);
+  }
+
+  if (insertedSet.size === 0) {
+    throw new Error("None of the selected field mappings matched text in word/document.xml.");
+  }
+
+  return {
+    buffer: zipSync(outEntries, { level: 6 }),
+    insertedPlaceholders: [...insertedSet],
+    forbiddenSourceLiterals,
+    previewParagraphs,
+  };
+}
+
 export interface DocxInspectionResult {
   detectedPlaceholders: string[];
   supportedPlaceholders: string[];
@@ -881,6 +1339,7 @@ export interface DocxInspectionResult {
   hasImages: boolean;
   hasTables: boolean;
   blankDetection: BlankFieldDetectionResult;
+  hardcodedDetection: HardcodedFieldDetectionResult;
 }
 
 export function extractDocxPlaceholders(
@@ -900,7 +1359,7 @@ export function extractDocxPlaceholders(
     if (name.startsWith("word/media/")) {
       hasImages = true;
     }
-    if (!/^word\/(document|header\d*|footer\d*)\.xml$/i.test(name)) {
+    if (!/^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/i.test(name)) {
       continue;
     }
     if (/^word\/(header|footer)/i.test(name)) {
@@ -930,6 +1389,7 @@ export function extractDocxPlaceholders(
   }
 
   const blankDetection = detectUnmappedBlankFieldsInDocx(bytes);
+  const hardcodedDetection = detectStaticOfferOrHardcodedFieldsInDocx(bytes);
   const detectedPlaceholders = [...detectedSet];
   return {
     detectedPlaceholders,
@@ -940,19 +1400,30 @@ export function extractDocxPlaceholders(
     hasImages,
     hasTables,
     blankDetection,
+    hardcodedDetection,
   };
 }
 
 export function personalizeDocxBuffer(
   bytes: Uint8Array,
   variables: Record<string, string>,
-  options?: { fieldMappings?: DocxFieldMappingRule[] | undefined },
+  options?: {
+    fieldMappings?: DocxFieldMappingRule[] | undefined;
+    requirePersonalization?: boolean | undefined;
+    forbiddenSourceLiterals?: string[] | undefined;
+    expectedEmployeeName?: string | undefined;
+    otherRecipientNames?: string[] | undefined;
+  },
 ): {
   buffer: Uint8Array;
   replacedPlaceholders: string[];
+  replacedValues: Record<string, string>;
   missingPlaceholders: string[];
   unresolvedPlaceholders: string[];
   remainingBlankFields: string[];
+  noReplacementsApplied: boolean;
+  leakedLiterals: string[];
+  missingExpectedRecipientName: boolean;
   previewParagraphs: string[];
   isVerifiedClean: boolean;
 } {
@@ -961,23 +1432,38 @@ export function personalizeDocxBuffer(
   const entries = unzipSync(freshBytes);
   const outEntries: Record<string, Uint8Array> = {};
   const replacedSet = new Set<string>();
+  const replacedValues: Record<string, string> = {};
   const missingSet = new Set<string>();
   const unresolvedSet = new Set<string>();
   const previewParagraphs: string[] = [];
+  const allRenderedTextParts: string[] = [];
+
+  const forbiddenList = [
+    ...(options?.forbiddenSourceLiterals ?? []),
+    ...(options?.otherRecipientNames ?? []),
+  ]
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 3);
 
   for (const [name, content] of Object.entries(entries)) {
-    if (/^word\/(document|header\d*|footer\d*)\.xml$/i.test(name)) {
+    if (/^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/i.test(name)) {
       const xml = strFromU8(content);
       const activeMappings =
         name === "word/document.xml" ? options?.fieldMappings : undefined;
       const res = transformWordXmlParagraphs(xml, variables, activeMappings);
       for (const p of res.replacedPlaceholders) replacedSet.add(p);
+      for (const [k, v] of Object.entries(res.replacedValues)) {
+        replacedValues[k] = v;
+      }
       for (const p of res.missingPlaceholders) missingSet.add(p);
       for (const p of res.unresolvedPlaceholders) unresolvedSet.add(p);
       if (name === "word/document.xml") {
         previewParagraphs.push(...res.paragraphs);
       }
+      allRenderedTextParts.push(...readRawWordParagraphs(res.updatedXml));
       outEntries[name] = strToU8(res.updatedXml);
+    } else if (name === "docProps/core.xml" && forbiddenList.length > 0) {
+      outEntries[name] = strToU8(scrubXmlForbiddenLiterals(strFromU8(content), forbiddenList));
     } else {
       outEntries[name] = content;
     }
@@ -989,17 +1475,47 @@ export function personalizeDocxBuffer(
     : previewParagraphs;
   const remainingBlankFields = detectRemainingBlankFieldsInParagraphs(renderedParagraphs);
 
+  const combinedRenderedLower = allRenderedTextParts.join("\n").toLowerCase();
+  const expectedNameTrimmed = (options?.expectedEmployeeName ?? "").trim();
+  const expectedNameLower = expectedNameTrimmed.toLowerCase();
+
+  const leakedLiterals: string[] = [];
+  for (const literal of [...new Set(forbiddenList)]) {
+    const lowerLit = literal.toLowerCase();
+    if (expectedNameLower && (lowerLit === expectedNameLower || expectedNameLower.includes(lowerLit))) {
+      continue;
+    }
+    if (combinedRenderedLower.includes(lowerLit)) {
+      leakedLiterals.push(literal);
+    }
+  }
+
+  const noReplacementsApplied = replacedSet.size === 0;
+  const missingExpectedRecipientName = Boolean(
+    expectedNameLower &&
+    replacedSet.has("employee_name") &&
+    !combinedRenderedLower.includes(expectedNameLower),
+  );
+  const requirePersonalization = options?.requirePersonalization !== false;
+
   return {
     buffer: zipSync(outEntries, { level: 6 }),
     replacedPlaceholders: [...replacedSet],
+    replacedValues,
     missingPlaceholders: [...missingSet],
     unresolvedPlaceholders: [...unresolvedSet],
     remainingBlankFields,
+    noReplacementsApplied,
+    leakedLiterals,
+    missingExpectedRecipientName,
     previewParagraphs: renderedParagraphs,
     isVerifiedClean:
       missingSet.size === 0 &&
       unresolvedSet.size === 0 &&
-      remainingBlankFields.length === 0,
+      remainingBlankFields.length === 0 &&
+      leakedLiterals.length === 0 &&
+      !missingExpectedRecipientName &&
+      !(requirePersonalization && noReplacementsApplied),
   };
 }
 
@@ -1118,8 +1634,10 @@ export async function personalizeFillablePdf(
 }
 
 /**
- * Maps verified Employee Records / Workforce / Relieving fields to custom template placeholders.
- * Never invents missing employment dates — leaves missing fields empty so pre-send validation blocks them.
+ * Maps verified Employee Records / Workforce / Relieving fields plus explicit HR per-recipient overrides
+ * to custom template placeholders.
+ * NEVER invents missing employment dates, compensation, or offer terms — leaves missing fields empty
+ * so pre-send validation strictly blocks affected recipients.
  */
 export function buildRecipientPlaceholderVariables(
   recipient: EmailCenterRecipientItem,
@@ -1127,6 +1645,7 @@ export function buildRecipientPlaceholderVariables(
     companyName?: string | undefined;
     issueDate?: string | undefined;
     isRelievingTemplate?: boolean | undefined;
+    fieldOverrides?: Record<string, string | null | undefined> | undefined;
   },
 ): Record<string, string> {
   const todayFormatted = formatLetterDate(new Date().toISOString().slice(0, 10));
@@ -1144,8 +1663,13 @@ export function buildRecipientPlaceholderVariables(
     overrides?.companyName ?? rc?.legalEmployer ?? recipient.legalEmployer ?? "",
   ).trim();
   const companyName = legalEmployer || "The AI School";
+  const resolvedIssue = rawIssue
+    ? formatLetterDate(rawIssue)
+    : overrides?.isRelievingTemplate
+      ? ""
+      : todayFormatted;
 
-  return {
+  const baseVars: Record<string, string> = {
     employee_name: recipient.fullName.trim(),
     employee_id: (recipient.employeeCode || recipient.historicalRecordId || "").trim(),
     designation: (rc?.designation || recipient.designation || "").trim(),
@@ -1161,12 +1685,50 @@ export function buildRecipientPlaceholderVariables(
     company_name: companyName,
     signatory_name: (rc?.signatoryName || "").trim(),
     signatory_title: (rc?.signatoryTitle || "").trim(),
-    issue_date: rawIssue
-      ? formatLetterDate(rawIssue)
-      : overrides?.isRelievingTemplate
-        ? ""
-        : todayFormatted,
+    issue_date: resolvedIssue,
+    letter_date: resolvedIssue,
+    department: (recipient.departmentName || "").trim(),
+    work_location: (recipient.workLocation || "").trim(),
+    reporting_manager: (recipient.reportingManagerName || "").trim(),
+    stipend: "",
+    salary_ctc: "",
+    internship_start_date: recipient.internshipStartDate
+      ? formatLetterDate(recipient.internshipStartDate)
+      : "",
+    internship_end_date: recipient.internshipEndDate
+      ? formatLetterDate(recipient.internshipEndDate)
+      : "",
+    probation_period: "",
   };
+
+  const fo = overrides?.fieldOverrides;
+  if (fo) {
+    for (const [k, rawVal] of Object.entries(fo)) {
+      const trimmed = String(rawVal ?? "").trim();
+      if (!trimmed) continue;
+      if (
+        (k === "joining_date" ||
+          k === "letter_date" ||
+          k === "issue_date" ||
+          k === "last_working_date" ||
+          k === "relieving_date" ||
+          k === "internship_start_date" ||
+          k === "internship_end_date") &&
+        /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ) {
+        baseVars[k] = formatLetterDate(trimmed);
+      } else {
+        baseVars[k] = trimmed;
+      }
+    }
+    if (fo["letter_date"] && !fo["issue_date"]) {
+      baseVars["issue_date"] = baseVars["letter_date"] ?? baseVars["issue_date"] ?? "";
+    } else if (fo["issue_date"] && !fo["letter_date"]) {
+      baseVars["letter_date"] = baseVars["issue_date"] ?? baseVars["letter_date"] ?? "";
+    }
+  }
+
+  return baseVars;
 }
 
 export function extractTemplatePlaceholdersFromStrings(strings: (string | null | undefined)[]): string[] {
@@ -1473,9 +2035,139 @@ const VALIDATION_STATUS_LABELS: Record<CustomRecipientValidationStatus, string> 
   blocked: "Blocked",
 };
 
+export function classifyCustomTemplateDocumentHealth(
+  template: Pick<
+    CustomEmailTemplateRecord,
+    | "name"
+    | "description"
+    | "purposeCategory"
+    | "attachmentFormat"
+    | "attachmentFilename"
+    | "documentMode"
+    | "pdfMode"
+    | "fieldMappings"
+    | "requiresRelievingApproval"
+    | "detectedPlaceholders"
+    | "documentPlaceholders"
+  >,
+): {
+  status: CustomDocumentHealthStatus;
+  label: string;
+  reason: string | null;
+  isEmployeeSpecific: boolean;
+  isUnsafeLegacyStatic: boolean;
+} {
+  const isEmployeeSpecific = isEmployeeSpecificLetterTemplate({
+    templateName: template.name,
+    attachmentFilename: template.attachmentFilename,
+    purposeCategory: template.purposeCategory,
+    description: template.description,
+    requiresRelievingApproval: template.requiresRelievingApproval,
+  });
+
+  if (template.attachmentFormat === "none") {
+    return {
+      status: "personalized_valid",
+      label: "Email Body Only",
+      reason: null,
+      isEmployeeSpecific,
+      isUnsafeLegacyStatic: false,
+    };
+  }
+
+  if (template.attachmentFormat === "pdf") {
+    if (template.pdfMode === "fillable") {
+      const hasFields =
+        (template.documentPlaceholders ?? template.detectedPlaceholders ?? []).length > 0;
+      return hasFields
+        ? {
+          status: "personalized_valid",
+          label: "Personalized & Valid (Fillable PDF)",
+          reason: null,
+          isEmployeeSpecific,
+          isUnsafeLegacyStatic: false,
+        }
+        : {
+          status: "requires_field_mapping",
+          label: "Requires Fillable Fields",
+          reason: "No supported AcroForm fields detected inside this PDF.",
+          isEmployeeSpecific,
+          isUnsafeLegacyStatic: isEmployeeSpecific,
+        };
+    }
+
+    if (isEmployeeSpecific) {
+      return {
+        status: "blocked",
+        label: "Blocked from Dispatch (Static PDF)",
+        reason:
+          "Employee-specific letters (offer, relieving, appraisal) cannot use a static non-fillable PDF. Upload a placeholder .docx or fillable PDF.",
+        isEmployeeSpecific: true,
+        isUnsafeLegacyStatic: true,
+      };
+    }
+
+    return {
+      status: "static",
+      label: "Static PDF",
+      reason: STATIC_PDF_WARNING_MESSAGE,
+      isEmployeeSpecific: false,
+      isUnsafeLegacyStatic: false,
+    };
+  }
+
+  // DOCX template
+  const enabledMappings = (template.fieldMappings ?? []).filter((m) => m.enabled);
+  const docPlaceholders = new Set<string>([
+    ...(template.documentPlaceholders ?? []),
+    ...enabledMappings.map((m) => m.placeholder),
+  ]);
+
+  if (isEmployeeSpecific && template.documentMode === "static") {
+    return {
+      status: "blocked",
+      label: "Blocked from Dispatch",
+      reason:
+        "Employee-specific letters cannot be dispatched in STATIC DOCUMENT mode. Review & convert fields into a personalized template.",
+      isEmployeeSpecific: true,
+      isUnsafeLegacyStatic: true,
+    };
+  }
+
+  if (template.documentMode === "static") {
+    return {
+      status: "static",
+      label: "Static Document",
+      reason: "Sent unmodified without per-employee personalization (general notices only).",
+      isEmployeeSpecific: false,
+      isUnsafeLegacyStatic: false,
+    };
+  }
+
+  if (docPlaceholders.size === 0) {
+    return {
+      status: "requires_field_mapping",
+      label: "Requires Field Mapping (0 Document Fields)",
+      reason:
+        "This Word document has zero dynamic document placeholders or enabled field mappings. Sending it in personalized mode is blocked to prevent sending another employee's details.",
+      isEmployeeSpecific,
+      isUnsafeLegacyStatic: true,
+    };
+  }
+
+  return {
+    status: "personalized_valid",
+    label: `Personalized & Valid (${docPlaceholders.size} doc field${docPlaceholders.size === 1 ? "" : "s"})`,
+    reason: null,
+    isEmployeeSpecific,
+    isUnsafeLegacyStatic: false,
+  };
+}
+
 /**
  * Evaluates whether a recipient can receive a custom email template cleanly
- * without inventing missing dates, sending blank DOCX slots, or bypassing relieving approval.
+ * without inventing missing dates, sending zero-placeholder DOCX files, leaking sample PII,
+ * or bypassing relieving approval.
  */
 export function evaluateCustomTemplateRecipientReadiness(input: {
   template: CustomEmailTemplateRecord;
@@ -1483,7 +2175,9 @@ export function evaluateCustomTemplateRecipientReadiness(input: {
   defaultEmailMode: RecipientEmailMode;
   overrideMode?: RecipientEmailMode | undefined;
   attachmentPlaceholders?: string[] | undefined;
+  documentPlaceholders?: string[] | undefined;
   attachmentHasUnmappedBlanks?: boolean | undefined;
+  fieldOverrides?: Record<string, string | null | undefined> | undefined;
 }): {
   validationStatus: CustomRecipientValidationStatus;
   statusLabel: string;
@@ -1502,6 +2196,13 @@ export function evaluateCustomTemplateRecipientReadiness(input: {
     purposeCategory: input.template.purposeCategory,
     requiresRelievingApproval: input.template.requiresRelievingApproval,
   });
+  const isEmployeeSpecific = isEmployeeSpecificLetterTemplate({
+    templateName: input.template.name,
+    attachmentFilename: input.template.attachmentFilename,
+    purposeCategory: input.template.purposeCategory,
+    description: input.template.description,
+    requiresRelievingApproval: input.template.requiresRelievingApproval,
+  });
 
   const emailResolution = resolveRecipientEmailSelection(
     input.recipient,
@@ -1512,6 +2213,7 @@ export function evaluateCustomTemplateRecipientReadiness(input: {
 
   const vars = buildRecipientPlaceholderVariables(input.recipient, {
     isRelievingTemplate,
+    fieldOverrides: input.fieldOverrides,
   });
 
   const renderedEmail = renderCustomEmailContent({
@@ -1528,25 +2230,33 @@ export function evaluateCustomTemplateRecipientReadiness(input: {
   const resolvedFilename =
     input.template.attachmentFormat !== "none"
       ? buildPersonalizedAttachmentFilename({
-          employeeFullName: input.recipient.fullName,
-          templateDisplayName: input.template.name,
-          format: input.template.attachmentFormat,
-          documentMode: effectiveDocMode,
-          staticOriginalFilename: input.template.attachmentFilename,
-        })
+        employeeFullName: input.recipient.fullName,
+        templateDisplayName: input.template.name,
+        format: input.template.attachmentFormat,
+        documentMode: effectiveDocMode,
+        staticOriginalFilename: input.template.attachmentFilename,
+      })
       : null;
 
   const enabledMappings = (input.template.fieldMappings ?? []).filter((m) => m.enabled);
+  const explicitDocPlaceholders =
+    input.documentPlaceholders ?? input.template.documentPlaceholders;
+  const fallbackAttachmentPlaceholders =
+    input.attachmentPlaceholders ?? input.template.detectedPlaceholders ?? [];
+
+  const docPlaceholders = new Set<string>([
+    ...(explicitDocPlaceholders !== undefined
+      ? explicitDocPlaceholders
+      : fallbackAttachmentPlaceholders),
+    ...enabledMappings.map((m) => m.placeholder),
+  ]);
+
   const allMissing = new Set<string>(renderedEmail.missingPlaceholders);
 
   if (
     (input.template.attachmentFormat === "docx" && effectiveDocMode === "personalized") ||
     (input.template.attachmentFormat === "pdf" && input.template.pdfMode === "fillable")
   ) {
-    const docPlaceholders = new Set<string>([
-      ...(input.attachmentPlaceholders ?? input.template.detectedPlaceholders ?? []),
-      ...enabledMappings.map((m) => m.placeholder),
-    ]);
     for (const key of docPlaceholders) {
       const val = String(vars[key] ?? "").trim();
       if (!val) {
@@ -1558,9 +2268,55 @@ export function evaluateCustomTemplateRecipientReadiness(input: {
   const missingPlaceholders = [...allMissing];
   const reasons: string[] = [];
 
-  if (isRelievingTemplate && input.template.documentMode === "static") {
+  if (isEmployeeSpecific && input.template.documentMode === "static") {
     reasons.push(
-      "Relieving templates require PERSONALIZED DOCUMENT mode and cannot be sent as a static unfilled file.",
+      isRelievingTemplate
+        ? "Relieving templates require PERSONALIZED DOCUMENT mode and cannot be sent as a static unfilled file."
+        : "Employee-specific letters (offer, appointment, appraisal) require PERSONALIZED DOCUMENT mode and cannot be sent as static attachments.",
+    );
+    return {
+      validationStatus: "invalid_template",
+      statusLabel: VALIDATION_STATUS_LABELS["invalid_template"],
+      emailResolution,
+      missingPlaceholders,
+      ready: false,
+      reason: reasons[0]!,
+      reasons,
+      resolvedVariables: vars,
+      resolvedFilename,
+      isRelievingTemplate,
+    };
+  }
+
+  if (
+    isEmployeeSpecific &&
+    input.template.attachmentFormat === "pdf" &&
+    input.template.pdfMode !== "fillable"
+  ) {
+    reasons.push(
+      "This PDF has no fillable form fields. Upload a personalized Word (.docx) template or fillable PDF for employee-specific letters.",
+    );
+    return {
+      validationStatus: "invalid_template",
+      statusLabel: VALIDATION_STATUS_LABELS["invalid_template"],
+      emailResolution,
+      missingPlaceholders,
+      ready: false,
+      reason: reasons[0]!,
+      reasons,
+      resolvedVariables: vars,
+      resolvedFilename,
+      isRelievingTemplate,
+    };
+  }
+
+  if (
+    input.template.attachmentFormat === "docx" &&
+    effectiveDocMode === "personalized" &&
+    docPlaceholders.size === 0
+  ) {
+    reasons.push(
+      "Uploaded Word document has zero document placeholders or enabled field mappings. Review & convert document fields before sending.",
     );
     return {
       validationStatus: "invalid_template",

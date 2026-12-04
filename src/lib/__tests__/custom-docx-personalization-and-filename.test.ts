@@ -1,19 +1,30 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { PDFDocument } from "pdf-lib";
 import { describe, expect, it } from "vitest";
 import {
   buildPersonalizedAttachmentFilename,
   buildRecipientPlaceholderVariables,
+  classifyCustomTemplateDocumentHealth,
+  convertStaticDocxToPlaceholderTemplate,
   detectRemainingBlankFieldsInParagraphs,
+  detectStaticOfferOrHardcodedFieldsInDocx,
   detectUnmappedBlankFieldsInDocx,
   evaluateCustomTemplateRecipientReadiness,
   extractDocxPlaceholders,
+  inspectPdfTemplate,
+  isEmployeeSpecificLetterTemplate,
   isRelievingStyleCustomTemplate,
   personalizeDocxBuffer,
+  personalizeFillablePdf,
+  redactConfidentialVariablesForLog,
+  resolveEmailCenterAccessPolicy,
 } from "../email-center/custom-templates";
 import type {
   CustomEmailTemplateRecord,
+  DocxFieldMappingRule,
   EmailCenterRecipientItem,
 } from "../email-center/types";
 import { DEFAULT_EMAIL_TEMPLATES } from "../recruitment/email-templates";
@@ -516,5 +527,469 @@ describe("Custom DOCX Relieving Personalization, Validation, Filename & SMTP MIM
     expect(migSql).toContain("document_mode");
     expect(migSql).toContain("field_mappings");
     expect(migSql).toContain("requires_relieving_approval");
+
+    const guardMigSql = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        "supabase/migrations/20261204120000_custom_templates_document_placeholders_and_pii_guards.sql",
+      ),
+      "utf8",
+    );
+    expect(guardMigSql).toContain("document_placeholders");
+    expect(guardMigSql).toContain("forbidden_source_literals");
+  });
+});
+
+function buildSyntheticStaticOfferDocx(): Uint8Array {
+  const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>OFFER OF INTERNSHIP — DEEPANNOTATE</w:t></w:r></w:p>
+    <w:p><w:r><w:t xml:space="preserve">Date: 21 May 2026</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Dear A Shreya Reddy,</w:t></w:r></w:p>
+    <w:p><w:r><w:t xml:space="preserve">We are pleased to offer you the position of AI Data Annotation Analyst – Intern at Learning Paths Technologies LLP.</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Joining Date</w:t></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>21 May 2026</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:t>Stipend</w:t></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>₹10,000 per month</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:r><w:t>Authorized Signatory</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`;
+
+  return zipSync({
+    "[Content_Types].xml": strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>',
+    ),
+    "docProps/core.xml": strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"><dc:title>Offer - A Shreya Reddy</dc:title><dc:creator>A Shreya Reddy</dc:creator></cp:coreProperties>',
+    ),
+    "word/styles.xml": strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Normal"/></w:styles>',
+    ),
+    "word/document.xml": strToU8(docXml),
+    "word/header1.xml": strToU8(
+      '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:drawing>DeepAnnotateLetterhead</w:drawing></w:r></w:p></w:hdr>',
+    ),
+    "word/footer1.xml": strToU8(
+      '<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>The AI School • Hyderabad</w:t></w:r></w:p></w:ftr>',
+    ),
+    "word/media/letterhead.png": new Uint8Array([137, 80, 78, 71, 10, 20, 30]),
+    "word/media/signature_stamp.png": new Uint8Array([137, 80, 78, 71, 40, 50, 60]),
+  });
+}
+
+describe("Offer Letter & Custom DOCX Anti-Leakage, Static Conversion & Dispatch Safety (18 Cases)", () => {
+  it("Cases 1–2: blocks zero-placeholder static DOCX even when email body has {{employee_name}}", () => {
+    const staticDocx = buildSyntheticStaticOfferDocx();
+    const inspected = extractDocxPlaceholders(staticDocx);
+    expect(inspected.detectedPlaceholders).toEqual([]);
+    expect(inspected.hardcodedDetection.hasLikelyHardcodedPii).toBe(true);
+
+    const detectedTexts = inspected.hardcodedDetection.candidates.map((c) => c.detectedText);
+    expect(detectedTexts).toContain("A Shreya Reddy");
+    expect(detectedTexts).toContain("21 May 2026");
+    expect(detectedTexts.some((t) => t.includes("10,000"))).toBe(true);
+    expect(detectedTexts.some((t) => t.includes("AI Data Annotation Analyst"))).toBe(true);
+
+    // Email body has {{employee_name}}, but documentPlaceholders is [] -> MUST block!
+    const unsafeOfferTpl = makeCustomRelievingTemplate({
+      id: "offer-v1",
+      name: "DeepAnnotate Offer Letter Template",
+      attachmentFilename: "DeepAnnotate_Offer_Letter_Template.docx",
+      requiresRelievingApproval: false,
+      documentMode: "personalized",
+      detectedPlaceholders: ["employee_name", "employee_id", "designation"],
+      documentPlaceholders: [],
+      fieldMappings: [],
+    });
+
+    const health = classifyCustomTemplateDocumentHealth(unsafeOfferTpl);
+    expect(health.status).toBe("requires_field_mapping");
+    expect(health.isUnsafeLegacyStatic).toBe(true);
+    expect(isEmployeeSpecificLetterTemplate({ templateName: unsafeOfferTpl.name })).toBe(true);
+
+    const gnaneswar = makeEmployee({
+      recordId: "rec-gnan",
+      fullName: "Gnaneswar Chatla",
+      employeeCode: "TAS-023",
+      designation: "AI Data Annotation Analyst",
+      joiningDate: "2026-12-05",
+      relievingCase: null,
+    });
+    const evalRes = evaluateCustomTemplateRecipientReadiness({
+      template: unsafeOfferTpl,
+      recipient: gnaneswar,
+      defaultEmailMode: "personal",
+    });
+    expect(evalRes.ready).toBe(false);
+    expect(evalRes.validationStatus).toBe("invalid_template");
+
+    // Static mode is also strictly blocked for employee-specific offer letters
+    const staticAttempt = evaluateCustomTemplateRecipientReadiness({
+      template: { ...unsafeOfferTpl, documentMode: "static" },
+      recipient: gnaneswar,
+      defaultEmailMode: "personal",
+    });
+    expect(staticAttempt.ready).toBe(false);
+    expect(staticAttempt.validationStatus).toBe("invalid_template");
+  });
+
+  it("Cases 3–5 & 16: explicitly converts static DOCX to v2 preserving design, personalizes per recipient with unique SHA-256", async () => {
+    const rawStatic = buildSyntheticStaticOfferDocx();
+    const rawZipBefore = unzipSync(rawStatic);
+    const { candidates } = detectStaticOfferOrHardcodedFieldsInDocx(rawStatic);
+
+    const mappings: DocxFieldMappingRule[] = candidates.map((c) => ({
+      id: `m-${c.id}`,
+      placeholder: c.suggestedPlaceholder,
+      label: c.detectedText,
+      paragraphIndex: c.paragraphIndex,
+      anchorSnippet: c.detectedText,
+      sourceLiteral: c.detectedText,
+      strategy: "exact_text_in_paragraph",
+      enabled: true,
+    }));
+
+    const convertedV2 = convertStaticDocxToPlaceholderTemplate(rawStatic, mappings);
+    expect(convertedV2.insertedPlaceholders).toContain("employee_name");
+    expect(convertedV2.insertedPlaceholders).toContain("letter_date");
+    expect(convertedV2.insertedPlaceholders).toContain("joining_date");
+    expect(convertedV2.insertedPlaceholders).toContain("designation");
+    expect(convertedV2.insertedPlaceholders).toContain("stipend");
+    expect(convertedV2.forbiddenSourceLiterals).toEqual(["A Shreya Reddy"]);
+
+    // Branding media, styles, header, footer preserved identically; docProps scrubbed of Shreya
+    const v2Zip = unzipSync(convertedV2.buffer);
+    expect(Buffer.from(v2Zip["word/media/letterhead.png"]!).equals(Buffer.from(rawZipBefore["word/media/letterhead.png"]!))).toBe(true);
+    expect(Buffer.from(v2Zip["word/media/signature_stamp.png"]!).equals(Buffer.from(rawZipBefore["word/media/signature_stamp.png"]!))).toBe(true);
+    expect(Buffer.from(v2Zip["word/styles.xml"]!).equals(Buffer.from(rawZipBefore["word/styles.xml"]!))).toBe(true);
+    expect(strFromU8(v2Zip["docProps/core.xml"]!)).not.toContain("A Shreya Reddy");
+
+    const gnaneswar = makeEmployee({
+      recordId: "rec-gnan",
+      fullName: "Gnaneswar Chatla",
+      employeeCode: "TAS-023",
+      designation: "AI Data Annotation Analyst",
+      joiningDate: null,
+      relievingCase: null,
+    });
+    const priya = makeEmployee({
+      recordId: "rec-priya",
+      fullName: "Priya Sharma",
+      employeeCode: "TAS-045",
+      designation: "Junior AI Engineer",
+      joiningDate: "2026-12-10",
+      personalEmail: "priya.sharma@gmail.com",
+      relievingCase: null,
+    });
+
+    const gnanVars = buildRecipientPlaceholderVariables(gnaneswar, {
+      fieldOverrides: {
+        letter_date: "2026-12-04",
+        joining_date: "2026-12-08",
+        stipend: "₹12,000 per month",
+      },
+    });
+    const priyaVars = buildRecipientPlaceholderVariables(priya, {
+      fieldOverrides: {
+        letter_date: "2026-12-04",
+        stipend: "₹18,000 per month",
+      },
+    });
+
+    const gnanOut = personalizeDocxBuffer(convertedV2.buffer, gnanVars, {
+      forbiddenSourceLiterals: convertedV2.forbiddenSourceLiterals,
+      expectedEmployeeName: gnaneswar.fullName,
+      otherRecipientNames: [priya.fullName],
+    });
+    const priyaOut = personalizeDocxBuffer(convertedV2.buffer, priyaVars, {
+      forbiddenSourceLiterals: convertedV2.forbiddenSourceLiterals,
+      expectedEmployeeName: priya.fullName,
+      otherRecipientNames: [gnaneswar.fullName],
+    });
+
+    expect(gnanOut.isVerifiedClean).toBe(true);
+    expect(priyaOut.isVerifiedClean).toBe(true);
+    expect(gnanOut.noReplacementsApplied).toBe(false);
+    expect(gnanOut.leakedLiterals).toEqual([]);
+
+    const gnanSha = crypto.createHash("sha256").update(gnanOut.buffer).digest("hex");
+    const priyaSha = crypto.createHash("sha256").update(priyaOut.buffer).digest("hex");
+    expect(gnanSha).not.toBe(priyaSha);
+
+    const gnanXml = strFromU8(unzipSync(gnanOut.buffer)["word/document.xml"]!);
+    const priyaXml = strFromU8(unzipSync(priyaOut.buffer)["word/document.xml"]!);
+
+    expect(gnanXml).toContain("Dear Gnaneswar Chatla,");
+    expect(gnanXml).toContain("8 Dec 2026");
+    expect(gnanXml).toContain("₹12,000 per month");
+    expect(gnanXml).not.toContain("A Shreya Reddy");
+    expect(gnanXml).not.toContain("Priya Sharma");
+
+    expect(priyaXml).toContain("Dear Priya Sharma,");
+    expect(priyaXml).toContain("10 Dec 2026");
+    expect(priyaXml).toContain("₹18,000 per month");
+    expect(priyaXml).not.toContain("A Shreya Reddy");
+    expect(priyaXml).not.toContain("Gnaneswar Chatla");
+
+    // Verify outgoing SMTP MIME attachment matches preview bytes identically
+    let sentAttachmentBytes: Buffer | null = null;
+    let sentFilename = "";
+    const transport = createHostingerSmtpTransport({
+      allowInTests: true,
+      env: {
+        SMTP_HOST: "smtp.hostinger.com",
+        SMTP_PORT: "465",
+        SMTP_SECURE: "true",
+        SMTP_USER: "hr@theaischool.co",
+        SMTP_PASS: "mock-test",
+        EMAIL_FROM: "hr@theaischool.co",
+      },
+      transporterFactory: () => ({
+        async sendMail(mailOptions) {
+          sentAttachmentBytes = mailOptions.attachments?.[0]?.content as Buffer;
+          sentFilename = String(mailOptions.attachments?.[0]?.filename ?? "");
+          return {
+            messageId: "<offer-test@theaischool.co>",
+            response: "250 Ok",
+            accepted: [String(mailOptions.to)],
+            rejected: [],
+          };
+        },
+      }),
+    });
+
+    const expectedFilename = buildPersonalizedAttachmentFilename({
+      employeeFullName: gnaneswar.fullName,
+      templateDisplayName: "DeepAnnotate Offer Letter Template",
+      format: "docx",
+      documentMode: "personalized",
+    });
+    await transport.send({
+      to: gnaneswar.personalEmail!,
+      subject: `Offer Letter — ${gnaneswar.fullName}`,
+      html: `<p>Dear ${gnaneswar.fullName}</p>`,
+      text: `Dear ${gnaneswar.fullName}`,
+      idempotencyKey: "offer-preview-match-1",
+      attachments: [
+        {
+          filename: expectedFilename,
+          content: Buffer.from(gnanOut.buffer),
+          contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          contentDisposition: "attachment",
+        },
+      ],
+    });
+    expect(sentFilename).toBe("Gnaneswar Chatla - DeepAnnotate Offer Letter Template.docx");
+    expect(sentAttachmentBytes).not.toBeNull();
+    expect(
+      crypto.createHash("sha256").update(sentAttachmentBytes!).digest("hex"),
+    ).toBe(gnanSha);
+  });
+
+  it("Cases 6–8: supports split XML runs, headers/footers/tables, and Word MERGEFIELD tokens", () => {
+    const richDocx = zipSync({
+      "[Content_Types].xml": strToU8(
+        '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>',
+      ),
+      "word/document.xml": strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:rPr><w:b/><w:color w:val="B91C1C"/></w:rPr><w:t>Dear {{emp</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>loyee_name}},</w:t></w:r></w:p>
+    <w:p><w:fldSimple w:instr=" MERGEFIELD designation \* MERGEFORMAT "><w:r><w:t>Role</w:t></w:r></w:fldSimple></w:p>
+    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> MERGEFIELD stipend </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>Placeholder</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:t>Location: {{work_location}}</w:t></w:p></w:tc></w:tr></w:tbl>
+  </w:body>
+</w:document>`),
+      "word/header1.xml": strToU8(
+        '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:t>Ref: {{employee_id}}</w:t></w:p></w:hdr>',
+      ),
+      "word/footer1.xml": strToU8(
+        '<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:t>Dept: {{department}}</w:t></w:p></w:ftr>',
+      ),
+    });
+
+    const inspected = extractDocxPlaceholders(richDocx);
+    expect(inspected.detectedPlaceholders).toEqual(
+      expect.arrayContaining([
+        "employee_name",
+        "designation",
+        "stipend",
+        "work_location",
+        "employee_id",
+        "department",
+      ]),
+    );
+
+    const out = personalizeDocxBuffer(richDocx, {
+      employee_name: "Gnaneswar Chatla",
+      designation: "AI Data Annotation Analyst",
+      stipend: "₹12,000 per month",
+      work_location: "AV HUB, Hyderabad",
+      employee_id: "TAS-023",
+      department: "Annotation",
+    });
+    expect(out.isVerifiedClean).toBe(true);
+    const outZip = unzipSync(out.buffer);
+    const outDoc = strFromU8(outZip["word/document.xml"]!);
+    expect(out.previewParagraphs).toContain("Dear Gnaneswar Chatla,");
+    expect(outDoc).toContain("<w:t>Dear Gnaneswar Chatla</w:t>");
+    expect(outDoc).toContain('<w:color w:val="B91C1C"/>');
+    expect(outDoc).toContain("AI Data Annotation Analyst");
+    expect(outDoc).toContain("₹12,000 per month");
+    expect(outDoc).toContain("Location: AV HUB, Hyderabad");
+    expect(strFromU8(outZip["word/header1.xml"]!)).toContain("Ref: TAS-023");
+    expect(strFromU8(outZip["word/footer1.xml"]!)).toContain("Dept: Annotation");
+  });
+
+  it("Cases 9–15: enforces missing compensation/joining date blocks, zero-replacement guard, PII leak guard & confidential redaction", () => {
+    const v2OfferTpl = makeCustomRelievingTemplate({
+      id: "offer-v2",
+      name: "DeepAnnotate Offer Letter Template",
+      attachmentFilename: "DeepAnnotate_Offer_Letter_Template.docx",
+      requiresRelievingApproval: false,
+      documentMode: "personalized",
+      detectedPlaceholders: ["employee_name", "letter_date", "joining_date", "designation", "stipend"],
+      documentPlaceholders: ["employee_name", "letter_date", "joining_date", "designation", "stipend"],
+      forbiddenSourceLiterals: ["A Shreya Reddy"],
+      fieldMappings: [],
+    });
+
+    const missingJoiningAndStipendEmp = makeEmployee({
+      recordId: "rec-gnan",
+      fullName: "Gnaneswar Chatla",
+      joiningDate: null,
+      relievingCase: null,
+    });
+
+    // Never guesses compensation or missing joining_date
+    const noVars = buildRecipientPlaceholderVariables(missingJoiningAndStipendEmp);
+    expect(noVars["stipend"]).toBe("");
+    expect(noVars["salary_ctc"]).toBe("");
+    expect(noVars["joining_date"]).toBe("");
+
+    const missingEval = evaluateCustomTemplateRecipientReadiness({
+      template: v2OfferTpl,
+      recipient: missingJoiningAndStipendEmp,
+      defaultEmailMode: "personal",
+    });
+    expect(missingEval.ready).toBe(false);
+    expect(missingEval.validationStatus).toBe("missing_information");
+    expect(missingEval.missingPlaceholders).toContain("joining_date");
+    expect(missingEval.missingPlaceholders).toContain("stipend");
+
+    // Partial batch isolation: verified recipient passes while incomplete recipient stays blocked
+    const completeEmp = makeEmployee({
+      recordId: "rec-ready",
+      fullName: "Priya Sharma",
+      joiningDate: "2026-12-10",
+      relievingCase: null,
+    });
+    const readyEval = evaluateCustomTemplateRecipientReadiness({
+      template: v2OfferTpl,
+      recipient: completeEmp,
+      defaultEmailMode: "personal",
+      fieldOverrides: { stipend: "₹15,000 per month" },
+    });
+    expect(readyEval.ready).toBe(true);
+
+    // Zero-replacement guard in personalized mode
+    const staticDoc = buildSyntheticStaticOfferDocx();
+    const zeroRep = personalizeDocxBuffer(staticDoc, { employee_name: "Gnaneswar Chatla" }, {
+      requirePersonalization: true,
+    });
+    expect(zeroRep.noReplacementsApplied).toBe(true);
+    expect(zeroRep.isVerifiedClean).toBe(false);
+
+    // Unresolved unknown token guard
+    const unknownTokDoc = zipSync({
+      "[Content_Types].xml": strToU8('<?xml version="1.0"?><Types/>'),
+      "word/document.xml": strToU8(
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:t>{{employee_name}} - {{unknown_token}}</w:t></w:p></w:body></w:document>',
+      ),
+    });
+    const unresolvedOut = personalizeDocxBuffer(unknownTokDoc, { employee_name: "Gnaneswar Chatla" });
+    expect(unresolvedOut.unresolvedPlaceholders).toContain("unknown_token");
+    expect(unresolvedOut.isVerifiedClean).toBe(false);
+
+    // Cross-recipient & forbidden source PII leakage block
+    const leakedDoc = zipSync({
+      "[Content_Types].xml": strToU8('<?xml version="1.0"?><Types/>'),
+      "word/document.xml": strToU8(
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:t>Dear {{employee_name}}, previous holder A Shreya Reddy details leaked.</w:t></w:p></w:body></w:document>',
+      ),
+    });
+    const leakOut = personalizeDocxBuffer(
+      leakedDoc,
+      { employee_name: "Gnaneswar Chatla" },
+      {
+        forbiddenSourceLiterals: ["A Shreya Reddy"],
+        expectedEmployeeName: "Gnaneswar Chatla",
+      },
+    );
+    expect(leakOut.leakedLiterals).toContain("A Shreya Reddy");
+    expect(leakOut.isVerifiedClean).toBe(false);
+
+    // Confidential log redaction masks stipend and salary_ctc
+    const redacted = redactConfidentialVariablesForLog({
+      employee_name: "Gnaneswar Chatla",
+      stipend: "₹12,000 per month",
+      salary_ctc: "₹6,00,000",
+    });
+    expect(redacted["employee_name"]).toBe("Gnaneswar Chatla");
+    expect(redacted["stipend"]).toBe("[REDACTED]");
+    expect(redacted["salary_ctc"]).toBe("[REDACTED]");
+
+    // Identical-hash & two-phase pre-send validation guard present in processBulkDispatchChunk
+    const bulkSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/lib/email-center-bulk.functions.ts"),
+      "utf8",
+    );
+    expect(bulkSrc).toContain("chunkPersonalizedHashes");
+    expect(bulkSrc).toContain("distinctRecipients.size > 1");
+    expect(bulkSrc).toContain("existingBatchHashes");
+    expect(bulkSrc).toContain("redactConfidentialVariablesForLog");
+  });
+
+  it("Cases 17–18: blocks static non-fillable PDFs for offer letters, supports fillable PDFs & enforces RBAC", async () => {
+    const staticPdfDoc = await PDFDocument.create();
+    staticPdfDoc.addPage([400, 400]).drawText("Offer Letter A Shreya Reddy", { x: 20, y: 350, size: 12 });
+    const staticPdfBytes = await staticPdfDoc.save();
+    const staticInspect = await inspectPdfTemplate(staticPdfBytes);
+    expect(staticInspect.mode).toBe("static");
+
+    const offerStaticPdfHealth = classifyCustomTemplateDocumentHealth({
+      name: "Offer Letter PDF",
+      description: "Offer letter",
+      purposeCategory: "hr_notice",
+      attachmentFormat: "pdf",
+      attachmentFilename: "offer.pdf",
+      documentMode: "static",
+      pdfMode: "static",
+      fieldMappings: [],
+      requiresRelievingApproval: false,
+      detectedPlaceholders: [],
+      documentPlaceholders: [],
+    });
+    expect(offerStaticPdfHealth.status).toBe("blocked");
+
+    const fillPdfDoc = await PDFDocument.create();
+    const page = fillPdfDoc.addPage([400, 400]);
+    const form = fillPdfDoc.getForm();
+    form.createTextField("employee_name").addToPage(page, { x: 20, y: 320, width: 200, height: 24 });
+    form.createTextField("stipend").addToPage(page, { x: 20, y: 280, width: 200, height: 24 });
+    const fillBytes = await fillPdfDoc.save();
+    const fillInspect = await inspectPdfTemplate(fillBytes);
+    expect(fillInspect.mode).toBe("fillable");
+    expect(fillInspect.detectedPlaceholders).toEqual(["employee_name", "stipend"]);
+
+    const filledMissing = await personalizeFillablePdf(fillBytes, { employee_name: "Gnaneswar Chatla", stipend: "" });
+    expect(filledMissing.missingPlaceholders).toEqual(["stipend"]);
+
+    const hr = resolveEmailCenterAccessPolicy("hr", ["emails:read:all", "emails:manage:all", "emails:send:all"]);
+    const employee = resolveEmailCenterAccessPolicy("employee", []);
+    const founder = resolveEmailCenterAccessPolicy("founder", ["emails:read:all"]);
+    expect(hr.canManageCustomTemplates).toBe(true);
+    expect(employee.canReadEmailCenter).toBe(false);
+    expect(founder.canManageCustomTemplates).toBe(false);
+    expect(founder.isReadOnly).toBe(true);
   });
 });

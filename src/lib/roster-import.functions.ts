@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { requirePermission } from "./actor.server";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 import {
   summariseRoster,
   validateRoster,
@@ -18,21 +19,25 @@ async function requireRosterAdmin(
 }
 
 async function buildLookups(supabase: Parameters<typeof requirePermission>[0]) {
-  const [{ data: departments }, { data: profiles }, { data: invitations }] = await Promise.all([
-    supabase.from("departments").select("id, name"),
-    supabase.from("profiles").select("id, work_email"),
-    supabase.from("invitations").select("email, status"),
-  ]);
+  const [snapshot, { data: departments }, { data: profiles }, { data: invitations }] =
+    await Promise.all([
+      loadProtectedIdentitySnapshot(),
+      supabase.from("departments").select("id, name"),
+      supabase.from("profiles").select("id, work_email"),
+      supabase.from("invitations").select("email, status"),
+    ]);
 
   return {
     departments: new Map(
       (departments ?? []).map((d: { id: string; name: string }) => [d.name.toLowerCase(), d.id]),
     ),
     accountsByEmail: new Map(
-      (profiles ?? []).map((p: { id: string; work_email: string }) => [
-        (p.work_email ?? "").toLowerCase(),
-        p.id,
-      ]),
+      (profiles ?? [])
+        .filter((p: { id: string }) => !snapshot.ids.has(p.id))
+        .map((p: { id: string; work_email: string }) => [
+          (p.work_email ?? "").toLowerCase(),
+          p.id,
+        ]),
     ),
     invitedEmails: new Set(
       (invitations ?? [])

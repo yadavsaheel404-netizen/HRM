@@ -802,7 +802,7 @@ export function BreakSchedulePanel() {
                   {item.reason && <p className="italic text-muted-foreground">&ldquo;{item.reason}&rdquo;</p>}
                 </div>
                 <span className="text-[11px] text-muted-foreground shrink-0">
-                  By {item.createdByName || "System"}
+                  {item.createdByName ? `By ${item.createdByName}` : "System update"}
                 </span>
               </div>
             ))}

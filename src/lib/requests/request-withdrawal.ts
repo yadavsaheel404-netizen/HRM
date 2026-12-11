@@ -288,7 +288,7 @@ export function canActorReviewWithdrawal(args: {
     return {
       allowed: false,
       requiresFinalizedOverride: false,
-      reason: "You do not have permission to view or review this protected account.",
+      reason: "Request not found.",
     };
   }
 
@@ -428,7 +428,7 @@ export function canActorDirectlyWithdraw(args: {
     return {
       allowed: false,
       requiresFinalizedOverride: false,
-      reason: "You do not have permission to view or modify this protected account.",
+      reason: "Request not found.",
     };
   }
 

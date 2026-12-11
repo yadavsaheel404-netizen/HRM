@@ -607,7 +607,7 @@ export function ManualAttendanceDialog({
                 <p className="font-medium">
                   {actorIsSuperAdmin
                     ? `Payroll cycle ${preview.cycleLabel} is finalized.`
-                    : `Payroll cycle ${preview.cycleLabel} is finalized. Only Super Admin can adjust closed periods.`}
+                    : `Payroll cycle ${preview.cycleLabel} is finalized and locked for standard attendance edits.`}
                 </p>
                 {actorIsSuperAdmin ? (
                   <>
@@ -790,7 +790,7 @@ export function ManualAttendanceDialog({
                 <p className="font-medium">
                   {actorIsSuperAdmin
                     ? `Payroll cycle ${bulkPreview.cycleLabel} is finalized.`
-                    : `Payroll cycle ${bulkPreview.cycleLabel} is finalized. Only Super Admin can mark closed cycles.`}
+                    : `Payroll cycle ${bulkPreview.cycleLabel} is finalized and locked for standard attendance edits.`}
                 </p>
                 {actorIsSuperAdmin ? (
                   <>

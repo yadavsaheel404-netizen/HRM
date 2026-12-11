@@ -341,7 +341,14 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
 
     // Protected system-owner accounts are excluded from every workforce total,
     // queue and list on every dashboard (HR, Manager, Lead, Founder, Admin, SA).
-    const protectedIds = await loadProtectedAccountIds(supabase);
+    const {
+      isProtectedAuditRow,
+      redactActorNameForViewer,
+      sanitizeNotificationForViewer,
+    } = await import("./privacy/super-admin-anonymity");
+    const { loadProtectedIdentitySnapshot } = await import("./privacy/super-admin-anonymity.server");
+    const protectedSnapshot = await loadProtectedIdentitySnapshot();
+    const protectedIds = protectedSnapshot.ids;
     const workforceProfilesRaw = excludeProtectedAccounts(workforceProfilesAll ?? [], protectedIds);
     const pendingDocsRaw = excludeProtectedAccounts(pendingDocsAll ?? [], protectedIds);
     const actionableRequestsRaw = excludeProtectedAccounts(actionableRequestsAll ?? [], protectedIds);
@@ -647,7 +654,7 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
 
     const allocCountByProject = new Map<string, Set<string>>();
     const activeProjectCountByUser = new Map<string, Set<string>>();
-    for (const a of activeAllocsRaw ?? []) {
+    for (const a of excludeProtectedAccounts(activeAllocsRaw ?? [], protectedIds)) {
       let set = allocCountByProject.get(a.project_id);
       if (!set) {
         set = new Set();
@@ -907,35 +914,44 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
 
     // 8. Activity feeds (audit trail masked for protected actors, personal review feedback, announcements & holidays)
     const isSuperAdminViewer = actor.roles.includes("super_admin");
-    const auditFeed: DashboardFeedItem[] = (auditLogsRaw ?? []).map((log) => {
-      const actorId = (log as { actor_id?: string | null }).actor_id ?? null;
-      const maskedEmail =
-        !isSuperAdminViewer && actorId && protectedIds.has(actorId)
-          ? "System Administrator"
-          : (log.actor_email ?? "System");
-      return {
+    const auditFeed: DashboardFeedItem[] = (auditLogsRaw ?? [])
+      .filter((log) => isSuperAdminViewer || !isProtectedAuditRow(log as { actor_id?: string | null; entity_id?: string | null }, protectedIds))
+      .map((log) => ({
         id: log.id,
-        kind: "audit",
+        kind: "audit" as const,
         title: log.action,
-        subtitle: `${maskedEmail} · ${log.entity_type}`,
+        subtitle: `${log.actor_email ?? "System"} · ${log.entity_type}`,
         timestamp: log.created_at,
         tone: log.action.includes("password") || log.action.includes("role") ? "warning" : "neutral",
+      }));
+
+    const personalFeedbackFeed: DashboardFeedItem[] = (myReviewEvents ?? []).map((ev) => {
+      const safeReviewerName = redactActorNameForViewer(
+        ev.reviewer_id,
+        nameOf(resolvedNames, ev.reviewer_id),
+        protectedIds,
+        isSuperAdminViewer,
+        null,
+      );
+      const actionLabel = ev.action.replace(/_/g, " ");
+      return {
+        id: ev.id,
+        kind: "review",
+        title: safeReviewerName ? `${safeReviewerName} · ${actionLabel}` : `Review · ${actionLabel}`,
+        subtitle: ev.note ?? `${ev.entity_type.replace(/_/g, " ")} reviewed`,
+        timestamp: ev.created_at,
+        tone:
+          ev.action === "approved" || ev.action === "approved_with_comment"
+            ? "success"
+            : ev.action === "revision_requested"
+              ? "warning"
+              : "danger",
       };
     });
 
-    const personalFeedbackFeed: DashboardFeedItem[] = (myReviewEvents ?? []).map((ev) => ({
-      id: ev.id,
-      kind: "review",
-      title: `${nameOf(resolvedNames, ev.reviewer_id)} · ${ev.action.replace(/_/g, " ")}`,
-      subtitle: ev.note ?? `${ev.entity_type.replace(/_/g, " ")} reviewed`,
-      timestamp: ev.created_at,
-      tone:
-        ev.action === "approved" || ev.action === "approved_with_comment"
-          ? "success"
-          : ev.action === "revision_requested"
-            ? "warning"
-            : "danger",
-    }));
+    const sanitizedNotifications = (notifications ?? [])
+      .map((row) => sanitizeNotificationForViewer(row as Record<string, unknown>, protectedSnapshot, isSuperAdminViewer))
+      .filter((row): row is NonNullable<typeof row> => row !== null);
 
     const orgUpdatesFeed: DashboardFeedItem[] = [
       ...(announcements ?? []).map((a) => ({
@@ -1168,8 +1184,8 @@ export const getRoleDashboard = createServerFn({ method: "GET" })
         auditFeed,
       },
       notifications: {
-        unreadCount: (notifications ?? []).filter((n) => !n.read_at).length,
-        items: notifications ?? [],
+        unreadCount: sanitizedNotifications.filter((n) => !n["read_at"]).length,
+        items: sanitizedNotifications as NonNullable<typeof notifications>,
       },
       orgUpdatesFeed,
       recruitment: {

@@ -86,6 +86,11 @@ import {
   isSafeInternalActionUrl,
   sanitizeNotificationMetadata,
 } from "./notifications/navigation";
+import {
+  isNotificationProtectedSubject,
+  sanitizeNotificationForViewer,
+} from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 import { isMissingSchemaResourceError } from "./schema-compat.server";
 
 export async function notify(
@@ -107,18 +112,51 @@ export async function notify(
   const safeUrl = isSafeInternalActionUrl(entry.actionUrl) ? entry.actionUrl.trim() : null;
   const cleanMeta = sanitizeNotificationMetadata(entry.metadata);
 
+  let effectiveActorId: string | null = entry.actorId ?? null;
+  let effectiveTitle = entry.title;
+  let effectiveBody = entry.body ?? null;
+  let effectiveMeta: Record<string, unknown> = cleanMeta;
+
+  try {
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const recipientIsProtected = snapshot.ids.has(entry.userId);
+    if (!recipientIsProtected) {
+      const candidate = {
+        user_id: entry.userId,
+        actor_id: effectiveActorId,
+        type: entry.type,
+        title: effectiveTitle,
+        body: effectiveBody,
+        entity_type: entry.entityType ?? null,
+        entity_id: entry.entityId ?? null,
+        metadata: effectiveMeta,
+      };
+      if (isNotificationProtectedSubject(candidate, snapshot)) {
+        return false;
+      }
+      const sanitized = sanitizeNotificationForViewer(candidate, snapshot, false);
+      if (!sanitized) return false;
+      effectiveActorId = sanitized.actor_id ?? null;
+      effectiveTitle = sanitized.title ?? effectiveTitle;
+      effectiveBody = sanitized.body ?? null;
+      effectiveMeta = sanitizeNotificationMetadata(sanitized.metadata ?? null);
+    }
+  } catch {
+    // Non-blocking fallback when identity snapshot cannot load
+  }
+
   const extendedPayload = {
     user_id: entry.userId,
-    actor_id: entry.actorId ?? null,
+    actor_id: effectiveActorId,
     type: entry.type,
-    title: entry.title,
-    body: entry.body ?? null,
+    title: effectiveTitle,
+    body: effectiveBody,
     entity_type: entry.entityType ?? null,
     entity_id: entry.entityId ?? null,
     section: entry.section ?? null,
     action_label: entry.actionLabel ?? null,
     action_url: safeUrl,
-    metadata: cleanMeta,
+    metadata: effectiveMeta,
   };
 
   const { error } = await (supabase as unknown as SupabaseClient<any>)
@@ -130,10 +168,10 @@ export async function notify(
   if (isMissingSchemaResourceError(error)) {
     const { error: baseErr } = await supabase.from("notifications").insert({
       user_id: entry.userId,
-      actor_id: entry.actorId ?? null,
+      actor_id: effectiveActorId,
       type: entry.type,
-      title: entry.title,
-      body: entry.body ?? null,
+      title: effectiveTitle,
+      body: effectiveBody,
       entity_type: entry.entityType ?? null,
       entity_id: entry.entityId ?? null,
     });

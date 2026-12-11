@@ -3,6 +3,8 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { requirePermission } from "./actor.server";
 import { writeAudit } from "./audit.server";
 import { inspectSheet, transformSheet, type Grid } from "./legacy-import/sheet";
+import { redactActorColumns, redactActorIdForViewer } from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 
 export type SheetPayload = { name: string; grid: Grid; projectId?: string | null };
 
@@ -173,13 +175,21 @@ export const listImportBatches = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     await requirePermission(context.supabase, context.userId, "import:manage:all");
-    const { data, error } = await context.supabase
-      .from("import_batches")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(50);
+    const { loadActor } = await import("./actor.server");
+    const [actor, snapshot, { data, error }] = await Promise.all([
+      loadActor(context.supabase, context.userId),
+      loadProtectedIdentitySnapshot(),
+      context.supabase
+        .from("import_batches")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(50),
+    ]);
     if (error) throw error;
-    return data ?? [];
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    return (data ?? []).map((row) =>
+      redactActorColumns(row, ["created_by"], snapshot.ids, viewerIsSuperAdmin),
+    );
   });
 
 export const getImportBatch = createServerFn({ method: "POST" })
@@ -188,8 +198,10 @@ export const getImportBatch = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "import:manage:all");
-
-    const [batch, rows, cells, signals] = await Promise.all([
+    const { loadActor } = await import("./actor.server");
+    const [actor, snapshot, batch, rows, cells, signals] = await Promise.all([
+      loadActor(supabase, userId),
+      loadProtectedIdentitySnapshot(),
       supabase.from("import_batches").select("*").eq("id", data.batchId).maybeSingle(),
       supabase
         .from("import_rows")
@@ -206,12 +218,33 @@ export const getImportBatch = createServerFn({ method: "POST" })
       supabase.from("import_signals").select("*").eq("batch_id", data.batchId),
     ]);
 
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
     const counts: Record<string, number> = {};
     for (const c of cells.data ?? []) counts[c.mapped_kind] = (counts[c.mapped_kind] ?? 0) + 1;
 
+    const safeRows = (rows.data ?? []).map((row) => {
+      const meta =
+        row.metadata && typeof row.metadata === "object" && !Array.isArray(row.metadata)
+          ? { ...(row.metadata as Record<string, unknown>) }
+          : null;
+      if (meta && typeof meta["suggestedUserId"] === "string") {
+        meta["suggestedUserId"] = redactActorIdForViewer(
+          meta["suggestedUserId"],
+          snapshot.ids,
+          viewerIsSuperAdmin,
+        );
+      }
+      return {
+        ...redactActorColumns(row, ["matched_user_id"], snapshot.ids, viewerIsSuperAdmin),
+        metadata: (meta ?? row.metadata) as typeof row.metadata,
+      };
+    });
+
     return {
-      batch: batch.data,
-      rows: rows.data ?? [],
+      batch: batch.data
+        ? redactActorColumns(batch.data, ["created_by"], snapshot.ids, viewerIsSuperAdmin)
+        : null,
+      rows: safeRows,
       cells: cells.data ?? [],
       signals: signals.data ?? [],
       cellCounts: counts,

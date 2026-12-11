@@ -12,6 +12,7 @@ import {
 } from "../geo";
 import { loadActiveOffices } from "../locations.server";
 import { loadProtectedAccountIds } from "../work-type.server";
+import { redactEntrySourceForViewer } from "../privacy/super-admin-anonymity";
 import { isMissingSchemaResourceError } from "../schema-compat.server";
 import { loadShiftPolicies } from "../shift/shift-policy.server";
 import { formatMinutes12, parseTimeToMinutes, resolveShiftPolicy } from "../shift/shift-policy";
@@ -188,7 +189,7 @@ export const previewManualAttendance = createServerFn({ method: "POST" })
     }
 
     if (protectedIds.has(data.targetUserId) && !actor.roles.includes("super_admin")) {
-      throw new Error("You do not have permission to view this protected account.");
+      throw new Error("Employee profile not found.");
     }
 
     const { data: targetProfile, error: profErr } = await admin
@@ -218,6 +219,15 @@ export const previewManualAttendance = createServerFn({ method: "POST" })
       previewDisplayLabel = punctuality.displayLabel;
     }
 
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const redactedPreviewSource = ctx.existingDay
+      ? redactEntrySourceForViewer(
+          ctx.existingDay.entry_source ?? "geofence_verified",
+          viewerIsSuperAdmin,
+          formatEntrySourceLabel,
+        )
+      : null;
+
     return {
       employee: {
         id: targetProfile.id,
@@ -236,18 +246,18 @@ export const previewManualAttendance = createServerFn({ method: "POST" })
       cycleKey: ctx.cycle.key,
       cycleLabel: ctx.cycle.label,
       cycleIsFinalized: ctx.cycleIsFinalized,
-      existingDay: ctx.existingDay
+      existingDay: ctx.existingDay && redactedPreviewSource
         ? {
-            id: ctx.existingDay.id,
-            workMode: ctx.existingDay.work_mode,
-            checkInAt: ctx.existingDay.check_in_at,
-            checkOutAt: ctx.existingDay.check_out_at,
-            locationStatus: ctx.existingDay.location_status,
-            officeLocationId: ctx.existingDay.office_location_id,
-            entrySource: ctx.existingDay.entry_source ?? "geofence_verified",
-            entrySourceLabel: formatEntrySourceLabel(ctx.existingDay.entry_source ?? "geofence_verified"),
-            manualCorrectionCount: ctx.existingDay.manual_correction_count ?? 0,
-          }
+          id: ctx.existingDay.id,
+          workMode: ctx.existingDay.work_mode,
+          checkInAt: ctx.existingDay.check_in_at,
+          checkOutAt: ctx.existingDay.check_out_at,
+          locationStatus: ctx.existingDay.location_status,
+          officeLocationId: ctx.existingDay.office_location_id,
+          entrySource: redactedPreviewSource.entrySource,
+          entrySourceLabel: redactedPreviewSource.entrySourceLabel,
+          manualCorrectionCount: ctx.existingDay.manual_correction_count ?? 0,
+        }
         : null,
       offices: ctx.offices.map((o) => ({
         id: o.id,
@@ -256,10 +266,10 @@ export const previewManualAttendance = createServerFn({ method: "POST" })
       })),
       previewArrival: data.actualTimeHm
         ? {
-            arrivalStatus: previewArrivalStatus,
-            minutesLate: previewMinutesLate,
-            displayLabel: previewDisplayLabel,
-          }
+          arrivalStatus: previewArrivalStatus,
+          minutesLate: previewMinutesLate,
+          displayLabel: previewDisplayLabel,
+        }
         : null,
       isSelfTarget: data.targetUserId === userId,
     };
@@ -398,15 +408,20 @@ async function persistSingleManualAttendanceRecord(args: PersistSingleWriteArgs)
 
   const previousValues = existing
     ? {
-        check_in_at: existing.check_in_at,
-        check_out_at: existing.check_out_at,
-        work_mode: existing.work_mode,
-        location_status: existing.location_status,
-        office_location_id: existing.office_location_id,
-        entry_source: existing.entry_source ?? "geofence_verified",
-        required_minutes: existing.required_minutes,
-      }
+      check_in_at: existing.check_in_at,
+      check_out_at: existing.check_out_at,
+      work_mode: existing.work_mode,
+      location_status: existing.location_status,
+      office_location_id: existing.office_location_id,
+      entry_source: existing.entry_source ?? "geofence_verified",
+      required_minutes: existing.required_minutes,
+    }
     : null;
+
+  const isSuperAdminActor = actorRole === "super_admin";
+  // Keep public attendance_days free of Super Admin actor attribution; real actor
+  // identity is recorded strictly in attendance_manual_corrections & audit_logs.
+  const publicEntrySource = isSuperAdminActor ? "approved_attendance_correction" : entrySource;
 
   const basePatch: Record<string, unknown> = {
     user_id: targetProfile.id,
@@ -415,7 +430,9 @@ async function persistSingleManualAttendanceRecord(args: PersistSingleWriteArgs)
     office_location_id: workMode === "wfo" ? resolvedOfficeId : null,
     // Explicitly never mark HR/Admin manual attendance as GPS geofence verified!
     location_status: "not_required",
-    exception_note: `[${formatEntrySourceLabel(entrySource)}] ${validation.auditReason}`,
+    exception_note: isSuperAdminActor
+      ? validation.auditReason
+      : `[${formatEntrySourceLabel(entrySource)}] ${validation.auditReason}`,
   };
 
   if (isCheckInAction) {
@@ -431,11 +448,11 @@ async function persistSingleManualAttendanceRecord(args: PersistSingleWriteArgs)
   const prevCount = Number(existing?.manual_correction_count ?? 0);
   const extendedPatch: Record<string, unknown> = {
     ...basePatch,
-    entry_source: entrySource,
-    manual_corrected_by: actorUserId,
+    entry_source: publicEntrySource,
+    manual_corrected_by: isSuperAdminActor ? null : actorUserId,
     manual_corrected_at: nowIso,
     manual_correction_reason: validation.auditReason,
-    manual_correction_evidence: validation.auditEvidence,
+    manual_correction_evidence: isSuperAdminActor ? "Attendance updated" : validation.auditEvidence,
     manual_correction_count: prevCount + 1,
   };
 
@@ -523,8 +540,6 @@ async function persistSingleManualAttendanceRecord(args: PersistSingleWriteArgs)
     },
   });
 
-  const actorLabel =
-    actorRole === "super_admin" ? "System Administrator" : actorRole === "hr" ? "HR" : "Admin";
   const formattedDate = new Date(`${workDate}T00:00:00+05:30`).toLocaleDateString("en-IN", {
     timeZone: "Asia/Kolkata",
     day: "numeric",
@@ -538,28 +553,48 @@ async function persistSingleManualAttendanceRecord(args: PersistSingleWriteArgs)
     hour12: true,
   });
   const shortRef = dayId.slice(0, 8).toUpperCase();
+  const actorLabel = actorRole === "hr" ? "HR" : "Admin";
 
   await notify(supabase, {
     userId: targetProfile.id,
-    actorId: actorUserId,
+    actorId: isSuperAdminActor ? null : actorUserId,
     type: `attendance.${validation.resolvedActionType}`,
-    title: `Your attendance for ${formattedDate} was marked by ${actorLabel}`,
-    body: isCheckInAction
-      ? `Arrival: ${formattedTime} IST (${validation.displayArrivalLabel}) · Ref: MAN-${shortRef}`
-      : `Departure: ${formattedTime} IST · Ref: MAN-${shortRef}`,
+    title: isSuperAdminActor
+      ? "Attendance Updated"
+      : `Your attendance for ${formattedDate} was marked by ${actorLabel}`,
+    body: isSuperAdminActor
+      ? isCheckInAction
+        ? `Your attendance for ${formattedDate} has been updated. Arrival: ${formattedTime} IST (${validation.displayArrivalLabel}).`
+        : `Your attendance for ${formattedDate} has been updated. Departure: ${formattedTime} IST.`
+      : isCheckInAction
+        ? `Arrival: ${formattedTime} IST (${validation.displayArrivalLabel}) · Ref: MAN-${shortRef}`
+        : `Departure: ${formattedTime} IST · Ref: MAN-${shortRef}`,
     entityType: "attendance_day",
     entityId: dayId,
     section: "attendance",
     actionLabel: "View My Day",
     actionUrl: `/my-day?date=${workDate}&section=attendance`,
-    metadata: {
-      workDate,
-      actionType: validation.resolvedActionType,
-      arrivalStatus: validation.arrivalStatus,
-      minutesLate: validation.minutesLate,
-      entrySource,
-    },
+    metadata: isSuperAdminActor
+      ? {
+          workDate,
+          actionType: validation.resolvedActionType,
+          arrivalStatus: validation.arrivalStatus,
+          minutesLate: validation.minutesLate,
+        }
+      : {
+          workDate,
+          actionType: validation.resolvedActionType,
+          arrivalStatus: validation.arrivalStatus,
+          minutesLate: validation.minutesLate,
+          entrySource,
+        },
   });
+
+  const actorVisibleSource = redactEntrySourceForViewer(
+    updatedDay["entry_source"] as string | null | undefined,
+    isSuperAdminActor,
+    formatEntrySourceLabel,
+  );
 
   return {
     ok: true as const,
@@ -572,13 +607,13 @@ async function persistSingleManualAttendanceRecord(args: PersistSingleWriteArgs)
       check_in_at: (updatedDay["check_in_at"] as string | null) ?? null,
       check_out_at: (updatedDay["check_out_at"] as string | null) ?? null,
       location_status: (updatedDay["location_status"] as string | null) ?? null,
-      entry_source: String(updatedDay["entry_source"] ?? entrySource),
+      entry_source: actorVisibleSource.entrySource,
     },
     arrivalStatus: validation.arrivalStatus,
     minutesLate: validation.minutesLate,
     displayArrivalLabel: validation.displayArrivalLabel,
-    entrySource,
-    entrySourceLabel: formatEntrySourceLabel(entrySource),
+    entrySource: actorVisibleSource.entrySource,
+    entrySourceLabel: actorVisibleSource.entrySourceLabel,
   };
 }
 
@@ -923,29 +958,19 @@ export const recordBulkManualAttendance = createServerFn({ method: "POST" })
 
     for (const entry of deduped) {
       const prof = profileMap.get(entry.targetUserId);
-      const displayName =
-        protectedIds.has(entry.targetUserId) && !actor.roles.includes("super_admin")
-          ? "Protected Account"
-          : (prof?.full_name ?? "Employee");
+      const isHiddenProtected =
+        protectedIds.has(entry.targetUserId) && !actor.roles.includes("super_admin");
+      const displayName = isHiddenProtected
+        ? "Employee"
+        : (prof?.full_name ?? "Employee");
 
-      if (!prof) {
+      if (!prof || isHiddenProtected) {
         results.push({
           userId: entry.targetUserId,
-          fullName: displayName,
+          fullName: "Employee",
           employeeCode: null,
           status: "failed",
           message: "Employee profile not found.",
-        });
-        continue;
-      }
-
-      if (protectedIds.has(prof.id) && !actor.roles.includes("super_admin")) {
-        results.push({
-          userId: prof.id,
-          fullName: "Protected Account",
-          employeeCode: null,
-          status: "failed",
-          message: "You do not have permission to modify this protected account.",
         });
         continue;
       }

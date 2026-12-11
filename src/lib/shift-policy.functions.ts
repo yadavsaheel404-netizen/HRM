@@ -5,6 +5,10 @@ import {
   canManageEmployeeShiftPolicies,
   canManageShiftPolicyScope,
 } from "./permissions";
+import {
+  redactActorIdForViewer,
+  redactActorNameForViewer,
+} from "./privacy/super-admin-anonymity";
 import { todayIso } from "./timezone";
 import {
   applyPlanInMemory,
@@ -270,21 +274,39 @@ export const getShiftPolicyWorkspace = createServerFn({ method: "POST" })
       }
       const names = await loadProfileNames(supabase, [...profileIds]);
       history = [...policies]
+        .filter((p) => isSuperAdmin || !(p.scope === "employee" && p.userId && protectedIds.has(p.userId)))
         .sort((a, b) => b.effectiveFrom.localeCompare(a.effectiveFrom) || b.version - a.version)
-        .map((p) => ({
-          ...p,
-          createdByName: p.createdBy
-            ? !isSuperAdmin && protectedIds.has(p.createdBy)
-              ? "Protected Account"
-              : nameOf(names, p.createdBy)
-            : null,
-          employeeName:
-            p.scope === "employee" && p.userId
-              ? !isSuperAdmin && protectedIds.has(p.userId)
-                ? "Protected Account"
-                : nameOf(names, p.userId)
+        .map((p) => {
+          const visibleCreatedBy = redactActorIdForViewer(p.createdBy, protectedIds, isSuperAdmin);
+          const visibleUserId =
+            p.scope === "employee"
+              ? redactActorIdForViewer(p.userId, protectedIds, isSuperAdmin)
+              : p.userId;
+          return {
+            ...p,
+            createdBy: visibleCreatedBy,
+            userId: visibleUserId,
+            createdByName: visibleCreatedBy
+              ? redactActorNameForViewer(
+                  visibleCreatedBy,
+                  nameOf(names, visibleCreatedBy),
+                  protectedIds,
+                  isSuperAdmin,
+                  null,
+                )
               : null,
-        }));
+            employeeName:
+              p.scope === "employee" && visibleUserId
+                ? redactActorNameForViewer(
+                    visibleUserId,
+                    nameOf(names, visibleUserId),
+                    protectedIds,
+                    isSuperAdmin,
+                    null,
+                  )
+                : null,
+          };
+        });
     }
 
     return {

@@ -16,6 +16,11 @@ import {
   canManageEmployeeRecords,
   canViewRecordConfidentialFields,
 } from "./permissions";
+import {
+  isProtectedAuditRow,
+  sanitizeAuditDetailForViewer,
+} from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 import { isMissingSchemaResourceError } from "./schema-compat.server";
 import { todayIso } from "./timezone";
 import { loadProtectedAccountIds } from "./work-type.server";
@@ -198,13 +203,18 @@ function applyRecordFiltersToQuery(query: any, filters: RecordsListFilters) {
   return q;
 }
 
-async function loadUnifiedDataset(supabase: any): Promise<{
+async function loadUnifiedDataset(
+  supabase: any,
+  viewerIsSuperAdmin = false,
+): Promise<{
   schemaReady: boolean;
   unified: EmployeeRecordItem[];
   departments: { id: string; name: string }[];
 }> {
   const { loadUnifiedEmployeeDataset } = await import("./records/unified.server");
-  const { schemaReady, unified, departments } = await loadUnifiedEmployeeDataset(supabase);
+  const { schemaReady, unified, departments } = await loadUnifiedEmployeeDataset(supabase, {
+    viewerIsSuperAdmin,
+  });
   return { schemaReady, unified, departments };
 }
 
@@ -221,7 +231,10 @@ export const listEmployeeRecords = createServerFn({ method: "POST" })
     const canViewConfidential = canViewRecordConfidentialFields(actor.roles, actor.permissions);
     const canExport = canExportEmployeeRecords(actor.roles, actor.permissions);
 
-    const { schemaReady, unified, departments } = await loadUnifiedDataset(context.supabase);
+    const { schemaReady, unified, departments } = await loadUnifiedDataset(
+      context.supabase,
+      actor.roles.includes("super_admin"),
+    );
 
     let lastSyncedAt: string | null = null;
     for (const r of unified) {
@@ -306,10 +319,10 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
             .maybeSingle(),
           canViewConfidential
             ? supabaseAdmin
-                .from("documents")
-                .select("id, doc_type, status, file_name, reviewed_at")
-                .eq("user_id", wfProfileId)
-                .order("doc_type")
+              .from("documents")
+              .select("id, doc_type, status, file_name, reviewed_at")
+              .eq("user_id", wfProfileId)
+              .order("doc_type")
             : Promise.resolve({ data: [] as any[] }),
         ]);
         return {
@@ -336,19 +349,19 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
           ],
           workforceProfile: wfRes.data
             ? {
-                id: wfRes.data.id,
-                fullName: wfRes.data.full_name,
-                workEmail: wfRes.data.work_email,
-                employeeCode: wfRes.data.employee_code ?? null,
-                accountStatus: wfRes.data.account_status,
-                employmentStatus: wfRes.data.employment_status,
-                category: wfRes.data.category,
-                workType: wfRes.data.work_type ?? null,
-                designation: wfRes.data.designation ?? null,
-                departmentName: match.departmentName,
-                joiningDate: wfRes.data.joining_date ?? null,
-                lastWorkingDay: wfRes.data.last_working_day ?? null,
-              }
+              id: wfRes.data.id,
+              fullName: wfRes.data.full_name,
+              workEmail: wfRes.data.work_email,
+              employeeCode: wfRes.data.employee_code ?? null,
+              accountStatus: wfRes.data.account_status,
+              employmentStatus: wfRes.data.employment_status,
+              category: wfRes.data.category,
+              workType: wfRes.data.work_type ?? null,
+              designation: wfRes.data.designation ?? null,
+              departmentName: match.departmentName,
+              joiningDate: wfRes.data.joining_date ?? null,
+              lastWorkingDay: wfRes.data.last_working_day ?? null,
+            }
             : null,
           kycDocuments: ((docsRes.data ?? []) as any[]).map((d) => ({
             id: d.id,
@@ -379,7 +392,7 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
 
     const actualRecordId = recRow.id as string;
 
-    const [histRes, auditRes, wfRes, docsRes] = await Promise.all([
+    const [histRes, auditRes, wfRes, docsRes, snapshot] = await Promise.all([
       db
         .from("employee_employment_history")
         .select("*")
@@ -389,29 +402,30 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
         .order("created_at", { ascending: false }),
       canManage
         ? supabaseAdmin
-            .from("audit_logs")
-            .select("id, action, actor_id, actor_email, detail, created_at")
-            .eq("entity_type", "employee_record")
-            .eq("entity_id", actualRecordId)
-            .order("created_at", { ascending: false })
-            .limit(40)
+          .from("audit_logs")
+          .select("id, action, actor_id, actor_email, detail, created_at")
+          .eq("entity_type", "employee_record")
+          .eq("entity_id", actualRecordId)
+          .order("created_at", { ascending: false })
+          .limit(40)
         : Promise.resolve({ data: [] as any[] }),
       recRow.profile_id
         ? db
-            .from("profiles")
-            .select(
-              "id, full_name, work_email, employee_code, account_status, employment_status, category, work_type, designation, department_id, joining_date, last_working_day",
-            )
-            .eq("id", recRow.profile_id)
-            .maybeSingle()
+          .from("profiles")
+          .select(
+            "id, full_name, work_email, employee_code, account_status, employment_status, category, work_type, designation, department_id, joining_date, last_working_day",
+          )
+          .eq("id", recRow.profile_id)
+          .maybeSingle()
         : Promise.resolve({ data: null as any }),
       recRow.profile_id && canViewConfidential
         ? supabaseAdmin
-            .from("documents")
-            .select("id, doc_type, status, file_name, reviewed_at")
-            .eq("user_id", recRow.profile_id)
-            .order("doc_type")
+          .from("documents")
+          .select("id, doc_type, status, file_name, reviewed_at")
+          .eq("user_id", recRow.profile_id)
+          .order("doc_type")
         : Promise.resolve({ data: [] as any[] }),
+      loadProtectedIdentitySnapshot(),
     ]);
 
     let deptName: string | null = null;
@@ -424,7 +438,11 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
       deptName = d?.name ?? null;
     }
 
-    const mappedRecord = redactRecordForViewer(mapRecordRow(recRow), canViewConfidential);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const mappedRecord = redactRecordForViewer(
+      mapRecordRow(recRow, { protectedIds, viewerIsSuperAdmin }),
+      canViewConfidential,
+    );
     if (!canViewConfidential) {
       mappedRecord.hasDriveFolder =
         mappedRecord.documentSource === "HISTORICAL_GOOGLE_DRIVE" ||
@@ -436,19 +454,19 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
       employmentHistory: ((histRes.data ?? []) as any[]).map(mapHistoryRow),
       workforceProfile: wfRes.data
         ? {
-            id: wfRes.data.id,
-            fullName: wfRes.data.full_name,
-            workEmail: wfRes.data.work_email,
-            employeeCode: wfRes.data.employee_code ?? null,
-            accountStatus: wfRes.data.account_status,
-            employmentStatus: wfRes.data.employment_status,
-            category: wfRes.data.category,
-            workType: (wfRes.data as any).work_type ?? null,
-            designation: wfRes.data.designation ?? null,
-            departmentName: deptName,
-            joiningDate: wfRes.data.joining_date ?? null,
-            lastWorkingDay: (wfRes.data as any).last_working_day ?? null,
-          }
+          id: wfRes.data.id,
+          fullName: wfRes.data.full_name,
+          workEmail: wfRes.data.work_email,
+          employeeCode: wfRes.data.employee_code ?? null,
+          accountStatus: wfRes.data.account_status,
+          employmentStatus: wfRes.data.employment_status,
+          category: wfRes.data.category,
+          workType: (wfRes.data as any).work_type ?? null,
+          designation: wfRes.data.designation ?? null,
+          departmentName: deptName,
+          joiningDate: wfRes.data.joining_date ?? null,
+          lastWorkingDay: (wfRes.data as any).last_working_day ?? null,
+        }
         : null,
       kycDocuments: ((docsRes.data ?? []) as any[]).map((d) => ({
         id: d.id,
@@ -457,16 +475,19 @@ export const getEmployeeRecordDetail = createServerFn({ method: "GET" })
         fileName: d.file_name,
         reviewedAt: d.reviewed_at ?? null,
       })),
-      auditHistory: ((auditRes.data ?? []) as any[]).map((a) => ({
-        id: a.id,
-        action: a.action,
-        actorEmail:
-          !actor.roles.includes("super_admin") && a.actor_id && protectedIds.has(a.actor_id)
-            ? "System Administrator"
-            : (a.actor_email ?? null),
-        detail: (a.detail ?? {}) as SerializableMap,
-        createdAt: a.created_at,
-      })),
+      auditHistory: ((auditRes.data ?? []) as any[])
+        .filter((a) => actor.roles.includes("super_admin") || !isProtectedAuditRow(a, protectedIds))
+        .map((a) => ({
+          id: a.id,
+          action: a.action,
+          actorEmail: actor.roles.includes("super_admin") ? (a.actor_email ?? null) : (a.actor_email ?? null),
+          detail: sanitizeAuditDetailForViewer(
+            (a.detail ?? {}) as SerializableMap,
+            snapshot,
+            actor.roles.includes("super_admin"),
+          ) as SerializableMap,
+          createdAt: a.created_at,
+        })),
       canViewConfidential,
       canManage,
     };
@@ -770,13 +791,28 @@ export const updateEmployeeRecord = createServerFn({ method: "POST" })
     const db = looseDb(supabaseAdmin);
 
     // If editing an unsynced Workforce row ("wf:<profileId>"), materialize its 1-to-1 linked record first
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const actor = await loadActor(context.supabase, context.userId);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
     let targetRecordId = data.recordId;
     if (targetRecordId.startsWith("wf:")) {
       const wfProfileId = targetRecordId.slice(3);
+      if (!viewerIsSuperAdmin && snapshot.ids.has(wfProfileId)) {
+        throw new Error("Employee record not found.");
+      }
       const { syncProfileToEmployeeRecordSafe } = await import("./records/sync.server");
       const syncedId = await syncProfileToEmployeeRecordSafe(wfProfileId, context.userId);
       if (!syncedId) throw new Error("Failed to link Workforce profile into Employee Records.");
       targetRecordId = syncedId;
+    } else if (!viewerIsSuperAdmin) {
+      const { data: recCheck } = await db
+        .from("employee_records")
+        .select("profile_id")
+        .eq("id", targetRecordId)
+        .maybeSingle();
+      if (recCheck?.profile_id && snapshot.ids.has(recCheck.profile_id)) {
+        throw new Error("Employee record not found.");
+      }
     }
 
     const { data: existing, error: fetchErr } = await db
@@ -969,13 +1005,28 @@ export const addEmploymentHistoryPeriod = createServerFn({ method: "POST" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const db = looseDb(supabaseAdmin);
 
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const actor = await loadActor(context.supabase, context.userId);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
     let targetRecordId = data.recordId;
     if (targetRecordId.startsWith("wf:")) {
       const wfProfileId = targetRecordId.slice(3);
+      if (!viewerIsSuperAdmin && snapshot.ids.has(wfProfileId)) {
+        throw new Error("Employee record not found.");
+      }
       const { syncProfileToEmployeeRecordSafe } = await import("./records/sync.server");
       const syncedId = await syncProfileToEmployeeRecordSafe(wfProfileId, context.userId);
       if (!syncedId) throw new Error("Failed to link Workforce profile into Employee Records.");
       targetRecordId = syncedId;
+    } else if (!viewerIsSuperAdmin) {
+      const { data: recCheck } = await db
+        .from("employee_records")
+        .select("profile_id")
+        .eq("id", targetRecordId)
+        .maybeSingle();
+      if (recCheck?.profile_id && snapshot.ids.has(recCheck.profile_id)) {
+        throw new Error("Employee record not found.");
+      }
     }
 
     if (data.isCurrent) {
@@ -1063,7 +1114,7 @@ export const linkRecordToWorkforce = createServerFn({ method: "POST" })
     const db = looseDb(supabaseAdmin);
     const protectedIds = await loadProtectedAccountIds(context.supabase);
     if (protectedIds.has(data.profileId)) {
-      throw new Error("Protected accounts cannot be linked into Employee Records.");
+      throw new Error("Employee not found.");
     }
 
     const { data: conflict } = await db
@@ -1109,7 +1160,7 @@ export const linkRecordToWorkforce = createServerFn({ method: "POST" })
 export const syncWorkforceRecords = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    await assertRecordsManageAccess(context.supabase, context.userId);
+    const actor = await assertRecordsManageAccess(context.supabase, context.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { syncAllWorkforceToRecords } = await import("./records/sync.server");
     const result = await syncAllWorkforceToRecords(context.userId);
@@ -1121,7 +1172,10 @@ export const syncWorkforceRecords = createServerFn({ method: "POST" })
       detail: result,
     });
 
-    return result;
+    return {
+      ...result,
+      skippedProtected: actor.roles.includes("super_admin") ? result.skippedProtected : 0,
+    };
   });
 
 async function loadMatchingDirectory(supabase: any): Promise<{
@@ -1174,21 +1228,21 @@ async function loadMatchingDirectory(supabase: any): Promise<{
     recRes.error && isMissingSchemaResourceError(recRes.error)
       ? []
       : ((recRes.data ?? []) as any[])
-          .filter((r) => !r.profile_id || !protectedIds.has(r.profile_id))
-          .map((r) => ({
-            id: r.id,
-            historicalRecordCode: r.historical_record_code,
-            profileId: r.profile_id ?? null,
-            tasEmployeeCode: r.tas_employee_code ?? null,
-            displayName: r.display_name,
-            organizationEmail: r.organization_email ?? null,
-            personalEmail: r.personal_email ?? null,
-            phoneNumber: r.phone_number ?? null,
-            joiningDate: r.joining_date ?? null,
-            employmentStatus: r.employment_status,
-            designation: r.designation ?? null,
-            departmentName: r.department_name ?? null,
-          }));
+        .filter((r) => !r.profile_id || !protectedIds.has(r.profile_id))
+        .map((r) => ({
+          id: r.id,
+          historicalRecordCode: r.historical_record_code,
+          profileId: r.profile_id ?? null,
+          tasEmployeeCode: r.tas_employee_code ?? null,
+          displayName: r.display_name,
+          organizationEmail: r.organization_email ?? null,
+          personalEmail: r.personal_email ?? null,
+          phoneNumber: r.phone_number ?? null,
+          joiningDate: r.joining_date ?? null,
+          employmentStatus: r.employment_status,
+          designation: r.designation ?? null,
+          departmentName: r.department_name ?? null,
+        }));
 
   return { workforce, records, today: todayIso() };
 }

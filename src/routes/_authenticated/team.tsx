@@ -614,7 +614,7 @@ function TeamAttendanceMonitoringPage() {
                   </TooltipTrigger>
                   <TooltipContent className="max-w-xs text-xs">
                     {summary.mode === "single_day"
-                      ? "Total active workforce headcount across all eligible roles & categories (Founder, HR, Admin, Manager, Lead, Employee; Full-Time, Intern, Freelancer, Trainer), excluding protected Super Admin accounts and inactive/historical records."
+                      ? "Total active workforce headcount across all eligible roles & categories (Founder, HR, Admin, Manager, Lead, Employee; Full-Time, Intern, Freelancer, Trainer), excluding inactive/historical records."
                       : `Total eligible expected employee-days (${summary.expectedEmployeeDays}) across ${summary.workingDaysInRange} working day(s) for ${summary.activeWorkforceCount} active staff (excluding weekly offs, holidays & approved leaves).`}
                   </TooltipContent>
                 </Tooltip>

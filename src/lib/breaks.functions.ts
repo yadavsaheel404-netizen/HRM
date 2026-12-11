@@ -234,16 +234,21 @@ export const decidePersonalizedBreak = createServerFn({ method: "POST" })
       throw new Error(error?.message || "Failed to record decision.");
     }
 
+    const actorIsProtected = actor.roles.includes("super_admin") || protectedIds.has(userId);
+    const recipientIsProtected = protectedIds.has(reqRow.user_id);
+
     // Notify the employee
     await notify(supabaseAdmin, {
       userId: reqRow.user_id,
-      actorId: userId,
+      actorId: actorIsProtected && !recipientIsProtected ? null : userId,
       type: "break_decision",
       title: `Personalized Break ${data.decision === "approved" ? "Approved" : "Rejected"}`,
       body:
         data.decision === "approved"
           ? `Your personalized break request has been approved for ${approvedMins} minutes. You can start it from My Day.`
-          : `Your personalized break request was rejected by HR.${data.note ? ` Note: ${data.note}` : ""}`,
+          : actorIsProtected && !recipientIsProtected
+            ? `Your personalized break request was rejected.${data.note ? ` Note: ${data.note}` : ""}`
+            : `Your personalized break request was rejected by HR.${data.note ? ` Note: ${data.note}` : ""}`,
       entityType: "break_request",
       entityId: reqRow.id,
       section: "breaks",
@@ -285,6 +290,8 @@ export const listPersonalizedBreakRequests = createServerFn({ method: "GET" })
     ]);
     if (error) throw error;
 
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const { redactActorIdForViewer } = await import("./privacy/super-admin-anonymity");
     const requests: BreakRequestRow[] = (rows || [])
       .filter((r: any) => !protectedIds.has(r.user_id) || r.user_id === userId)
       .map((r: any) => ({
@@ -297,7 +304,7 @@ export const listPersonalizedBreakRequests = createServerFn({ method: "GET" })
         reason: r.reason,
         status: r.status,
         approvedMinutes: r.approved_minutes,
-        decidedBy: r.decided_by,
+        decidedBy: redactActorIdForViewer(r.decided_by, protectedIds, viewerIsSuperAdmin),
         decidedAt: r.decided_at,
         decisionNote: r.decision_note,
         consumedBreakId: r.consumed_break_id,

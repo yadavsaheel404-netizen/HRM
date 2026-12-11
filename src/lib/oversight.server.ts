@@ -17,6 +17,12 @@ import { excludeProtectedAccounts } from "./work-type";
 import { loadProfileWorkTypes, loadProtectedAccountIds } from "./work-type.server";
 import { loadShiftPolicies } from "./shift/shift-policy.server";
 import { resolveShiftPolicy } from "./shift/shift-policy";
+import {
+  redactActorIdForViewer,
+  redactActorNameForViewer,
+  redactEntrySourceForViewer,
+  scrubSuperAdminText,
+} from "./privacy/super-admin-anonymity";
 import { loadBreakPolicies } from "./breaks/break-policy.server";
 import {
   resolveApplicableBreakPolicies,
@@ -339,7 +345,9 @@ export function deriveDayStatusInMemory(
 export async function loadOversightRows(
   supabase: Client,
   filter: OversightFilter,
+  options?: { viewerIsSuperAdmin?: boolean },
 ): Promise<OversightRow[]> {
+  const viewerIsSuperAdmin = options?.viewerIsSuperAdmin === true;
   const baseAttSelect =
     "id, user_id, work_date, work_mode, check_in_at, check_out_at, required_minutes, exception_type, exception_note, location_status, location_distance_m, location_accuracy_m, location_latitude, location_longitude, office_locations(name)";
   const extAttSelect = `${baseAttSelect}, work_mode_segments, entry_source, manual_corrected_at, manual_corrected_by, manual_correction_reason, manual_correction_count`;
@@ -754,6 +762,9 @@ export async function loadOversightRows(
       : metrics.unitsCompleted;
 
     // 7. Structured EOD report
+    const safeReviewedBy = dayEod
+      ? redactActorIdForViewer(dayEod.reviewed_by, protectedIds, viewerIsSuperAdmin)
+      : null;
     const eodReport: OversightEodReport | null = dayEod
       ? {
         id: dayEod.id,
@@ -764,8 +775,14 @@ export async function loadOversightRows(
         status: dayEod.status,
         submittedAt: dayEod.submitted_at,
         reviewedAt: dayEod.reviewed_at,
-        reviewedBy: dayEod.reviewed_by,
-        reviewerName: dayEod.reviewed_by ? nameOf(names, dayEod.reviewed_by) : null,
+        reviewedBy: safeReviewedBy,
+        reviewerName: redactActorNameForViewer(
+          dayEod.reviewed_by,
+          safeReviewedBy ? nameOf(names, safeReviewedBy) : null,
+          protectedIds,
+          viewerIsSuperAdmin,
+          null,
+        ),
         reviewNote: dayEod.review_note,
       }
       : null;
@@ -851,24 +868,21 @@ export async function loadOversightRows(
       workModeSegments: Array.isArray(day.work_mode_segments)
         ? (day.work_mode_segments as WorkModeSegment[])
         : [],
-      entrySource:
-        day.entry_source ??
-        (day.work_mode === "wfo" && day.location_status === "verified"
-          ? "geofence_verified"
-          : day.work_mode === "wfh"
-            ? "wfh_authorized"
-            : "geofence_verified"),
-      entrySourceLabel: formatEntrySourceLabel(
-        day.entry_source ??
+      ...((): { entrySource: string; entrySourceLabel: string } => {
+        const rawSource =
+          day.entry_source ??
           (day.work_mode === "wfo" && day.location_status === "verified"
             ? "geofence_verified"
             : day.work_mode === "wfh"
               ? "wfh_authorized"
-              : "geofence_verified"),
-      ),
+              : "geofence_verified");
+        return redactEntrySourceForViewer(rawSource, viewerIsSuperAdmin, formatEntrySourceLabel);
+      })(),
       isManualOverride: isManualOverrideSource(day.entry_source),
       manualCorrectedAt: day.manual_corrected_at ?? null,
-      manualCorrectionReason: day.manual_correction_reason ?? null,
+      manualCorrectionReason: !viewerIsSuperAdmin
+        ? scrubSuperAdminText(day.manual_correction_reason ?? null)
+        : (day.manual_correction_reason ?? null),
       eodStatus,
       eodReport,
       blockers: formattedBlockers,
@@ -958,6 +972,8 @@ async function loadActiveWorkforceForMonitoring(
 async function loadCalendarContextForOversight(
   fromIso: string,
   toIso: string,
+  protectedIds: ReadonlySet<string>,
+  viewerIsSuperAdmin: boolean,
 ): Promise<{ settings: CalendarSettings; overrides: CalendarOverrideRecord[] }> {
   const admin = supabaseAdmin as unknown as SupabaseClient<any>;
   const [settingsRes, extOverridesRes] = await Promise.all([
@@ -1020,7 +1036,7 @@ async function loadCalendarContextForOversight(
     workType: (r["work_type"] as string | null) ?? null,
     effectivePolicy: String(r["effective_policy"] ?? "standard_10_00_ist"),
     source: String(r["source"] ?? "manual"),
-    updatedBy: (r["updated_by"] as string | null) ?? null,
+    updatedBy: redactActorIdForViewer((r["updated_by"] as string | null) ?? null, protectedIds, viewerIsSuperAdmin),
     updatedByName: null,
     updatedAt: (r["updated_at"] as string | null) ?? null,
     createdAt: (r["created_at"] as string | null) ?? null,
@@ -1252,10 +1268,12 @@ export async function loadOversightMonitoring(
   options?: {
     scopedUserIds?: ReadonlySet<string> | null;
     includeUnrecordedSingleDay?: boolean;
+    viewerIsSuperAdmin?: boolean;
   },
 ): Promise<OversightMonitoringPayload> {
   const now = new Date();
   const today = todayIso(now);
+  const viewerIsSuperAdmin = options?.viewerIsSuperAdmin === true;
   const protectedIds = await loadProtectedAccountIds(supabase);
 
   const [
@@ -1265,13 +1283,13 @@ export async function loadOversightMonitoring(
     { policies: shiftPolicies },
     { policies: breakPolicies },
   ] = await Promise.all([
-    loadOversightRows(supabase, filter),
+    loadOversightRows(supabase, filter, { viewerIsSuperAdmin }),
     loadActiveWorkforceForMonitoring(
       protectedIds,
       options?.scopedUserIds ?? null,
       filter.userId ?? null,
     ),
-    loadCalendarContextForOversight(filter.from, filter.to),
+    loadCalendarContextForOversight(filter.from, filter.to, protectedIds, viewerIsSuperAdmin),
     loadShiftPolicies(loose(supabase)),
     loadBreakPolicies(loose(supabase)),
   ]);

@@ -197,7 +197,7 @@ export function validateManualAttendanceInput(args: {
   if (targetIsProtectedSuperAdmin && !actorRoles.includes("super_admin")) {
     return {
       ok: false,
-      message: "You do not have permission to view or modify this protected account.",
+      message: "Employee profile not found.",
     };
   }
 
@@ -343,8 +343,14 @@ export function validateManualAttendanceInput(args: {
     effectiveShiftStartHm,
   );
 
-  const defaultReason =
-    resolvedActionType === "manual_check_in"
+  const isSuperAdmin = actorRoles.includes("super_admin");
+  const defaultReason = isSuperAdmin
+    ? resolvedActionType === "manual_check_in"
+      ? "Attendance updated"
+      : resolvedActionType === "correct_check_in"
+        ? "Arrival time updated"
+        : "Departure time updated"
+    : resolvedActionType === "manual_check_in"
       ? "Attendance marked by administrator"
       : resolvedActionType === "correct_check_in"
         ? "Arrival time updated by administrator"

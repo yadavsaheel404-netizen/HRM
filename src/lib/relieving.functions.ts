@@ -8,6 +8,7 @@ import { writeAudit } from "./audit.server";
 import type { RelievingCase, RelievingLetterData, RelievingStatus } from "./relieving/types";
 import { generateRelievingLetterPdf } from "./relieving/pdf-generator.server";
 import { createHostingerSmtpTransport, validateRecipientEmail } from "./recruitment/email-transport.server";
+import { redactActorIdForViewer } from "./privacy/super-admin-anonymity";
 import { loadProtectedAccountIds } from "./work-type.server";
 
 // Dynamic table helper to keep queries type-safe without depending on generated Supabase schema
@@ -16,11 +17,17 @@ function fromRelievingCases(supabase: any) {
 }
 
 // Helper to map DB snake_case row to RelievingCase model
-function mapDbRowToRelievingCase(row: any): RelievingCase {
+function mapDbRowToRelievingCase(
+  row: any,
+  options?: { protectedIds?: ReadonlySet<string>; viewerIsSuperAdmin?: boolean },
+): RelievingCase {
+  const protectedIds = options?.protectedIds ?? new Set<string>();
+  const viewerIsSuperAdmin = Boolean(options?.viewerIsSuperAdmin);
   return {
     id: row.id,
     userId: row.user_id,
-    createdBy: row.created_by,
+    createdBy:
+      redactActorIdForViewer(row.created_by, protectedIds, viewerIsSuperAdmin) ?? row.created_by,
     status: row.status,
     employeeName: row.employee_name,
     employeeCode: row.employee_code ?? null,
@@ -50,9 +57,9 @@ function mapDbRowToRelievingCase(row: any): RelievingCase {
     checklistAssets: Boolean(row.checklist_assets),
     checklistAccessRevocation: Boolean(row.checklist_access_revocation),
     checklistDuesCleared: Boolean(row.checklist_dues_cleared),
-    approvedBy: row.approved_by ?? null,
+    approvedBy: redactActorIdForViewer(row.approved_by ?? null, protectedIds, viewerIsSuperAdmin),
     approvedAt: row.approved_at ?? null,
-    relievedBy: row.relieved_by ?? null,
+    relievedBy: redactActorIdForViewer(row.relieved_by ?? null, protectedIds, viewerIsSuperAdmin),
     relievedAt: row.relieved_at ?? null,
     letterPdfPath: row.letter_pdf_path ?? null,
     letterPdfHash: row.letter_pdf_hash ?? null,
@@ -106,7 +113,9 @@ export const listRelievingCases = createServerFn({ method: "POST" })
         !protectedIds.has(r.user_id),
     );
 
-    const allCases: RelievingCase[] = visibleRows.map(mapDbRowToRelievingCase);
+    const allCases: RelievingCase[] = visibleRows.map((r: any) =>
+      mapDbRowToRelievingCase(r, { protectedIds, viewerIsSuperAdmin: isSuperAdmin }),
+    );
 
     // Filter by tab
     let filteredCases = allCases;
@@ -265,7 +274,10 @@ export const getRelievingCase = createServerFn({ method: "POST" })
     }
 
     return {
-      caseItem: mapDbRowToRelievingCase(row),
+      caseItem: mapDbRowToRelievingCase(row, {
+        protectedIds,
+        viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+      }),
       canManage: actor.permissions.includes("relieving:manage:all"),
       canApprove: actor.permissions.includes("relieving:approve:all"),
       canSend: actor.permissions.includes("relieving:send:all"),
@@ -409,11 +421,14 @@ export const saveRelievingCase = createServerFn({ method: "POST" })
               .filter((id) => id && id !== context.userId && id !== data.userId),
           ),
         );
+        const notifActorId = (await loadProtectedAccountIds(context.supabase)).has(context.userId)
+          ? null
+          : context.userId;
         await Promise.all(
           recipients.map((approverId) =>
             notify(supabaseAdmin, {
               userId: approverId,
-              actorId: context.userId,
+              actorId: notifActorId,
               type: "relieving.pending_approval",
               title: `Relieving case awaiting approval: ${data.employeeName}`,
               body: `Effective date ${data.relievingEffectiveDate}. Open Employee Relieving to review.`,
@@ -576,9 +591,12 @@ export const finalizeAndRelieveEmployee = createServerFn({ method: "POST" })
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const { notify } = await import("./daily-queries.server");
+      const notifActorId = (await loadProtectedAccountIds(context.supabase)).has(context.userId)
+        ? null
+        : context.userId;
       await notify(supabaseAdmin, {
         userId: row.user_id,
-        actorId: context.userId,
+        actorId: notifActorId,
         type: "relieving.letter_issued",
         title: "Experience & Relieving Letter issued",
         body: "Your relieving process is finalized. Open to view your official letter.",

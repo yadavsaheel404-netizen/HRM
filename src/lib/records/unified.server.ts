@@ -5,6 +5,11 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { rethrowDbError } from "../actor.server";
 import { isMissingSchemaResourceError } from "../schema-compat.server";
+import {
+  isSuperAdminIdentityLabel,
+  redactActorIdForViewer,
+  redactActorNameForViewer,
+} from "../privacy/super-admin-anonymity";
 import { todayIso } from "../timezone";
 import { loadProtectedAccountIds } from "../work-type.server";
 import { mergeWorkforceAndRecords, type UnifiedWorkforceProfileInput } from "./matcher";
@@ -50,9 +55,32 @@ export interface UnifiedRelievingCaseSummary {
   updatedAt: string;
 }
 
-export function mapEmployeeRecordRow(row: any): EmployeeRecordItem {
+export function mapEmployeeRecordRow(
+  row: any,
+  options?: { protectedIds?: ReadonlySet<string>; viewerIsSuperAdmin?: boolean },
+): EmployeeRecordItem {
   const driveUrl = row.drive_folder_url ? String(row.drive_folder_url) : null;
   const kycSummary = (row.kyc_summary ?? null) as KycSummarySnapshot | null;
+  const protectedIds = options?.protectedIds ?? new Set<string>();
+  const viewerIsSuperAdmin = Boolean(options?.viewerIsSuperAdmin);
+  const rawReportingManagerId = row.reporting_manager_id ? String(row.reporting_manager_id) : null;
+  const visibleReportingManagerId = redactActorIdForViewer(
+    rawReportingManagerId,
+    protectedIds,
+    viewerIsSuperAdmin,
+  );
+  const visibleReportingManagerName = redactActorNameForViewer(
+    rawReportingManagerId,
+    row.reporting_manager_name ?? null,
+    protectedIds,
+    viewerIsSuperAdmin,
+    null,
+  );
+  const visibleLastUpdatedBy = redactActorIdForViewer(
+    row.last_updated_by ?? null,
+    protectedIds,
+    viewerIsSuperAdmin,
+  );
   return {
     id: row.id,
     historicalRecordCode: row.historical_record_code,
@@ -75,8 +103,8 @@ export function mapEmployeeRecordRow(row: any): EmployeeRecordItem {
     departmentId: row.department_id ?? null,
     departmentName: row.department_name ?? null,
     designation: row.designation ?? null,
-    reportingManagerId: row.reporting_manager_id ?? null,
-    reportingManagerName: row.reporting_manager_name ?? null,
+    reportingManagerId: visibleReportingManagerId,
+    reportingManagerName: visibleReportingManagerName,
     legalEmployer: row.legal_employer ?? null,
     driveFolderUrl: driveUrl,
     driveFolderName: row.drive_folder_name ?? null,
@@ -90,7 +118,7 @@ export function mapEmployeeRecordRow(row: any): EmployeeRecordItem {
     sourceType: row.source_type ?? "manual_entry",
     sourceImportBatchId: row.source_import_batch_id ?? null,
     lastSyncedAt: row.last_synced_at ?? null,
-    lastUpdatedBy: row.last_updated_by ?? null,
+    lastUpdatedBy: visibleLastUpdatedBy,
     recordCompleteness: Number(row.record_completeness ?? 0),
     missingFields: Array.isArray(row.missing_fields) ? row.missing_fields : [],
     matchConfidence: row.match_confidence ?? "exact",
@@ -113,12 +141,16 @@ const RELIEVING_STATUS_RANK: Record<string, number> = {
   cancelled: 1,
 };
 
-export async function loadUnifiedEmployeeDataset(supabase: any): Promise<{
+export async function loadUnifiedEmployeeDataset(
+  supabase: any,
+  options?: { viewerIsSuperAdmin?: boolean },
+): Promise<{
   schemaReady: boolean;
   unified: EmployeeRecordItem[];
   departments: { id: string; name: string }[];
   relievingCasesByUserId: Map<string, UnifiedRelievingCaseSummary>;
 }> {
+  const viewerIsSuperAdmin = Boolean(options?.viewerIsSuperAdmin);
   const db = looseDb(supabaseAdmin);
   const protectedIds = await loadProtectedAccountIds(supabase);
 
@@ -146,8 +178,11 @@ export async function loadUnifiedEmployeeDataset(supabase: any): Promise<{
 
   const deptList = (deptsRes.data ?? []).map((d) => ({ id: d.id, name: d.name }));
   const deptMap = new Map(deptList.map((d) => [d.id, d.name]));
+  const nonProtectedProfiles = ((profilesRes.data ?? []) as any[]).filter(
+    (p) => !protectedIds.has(p.id) && !isSuperAdminIdentityLabel(p.full_name),
+  );
   const nameById = new Map<string, string>();
-  for (const p of (profilesRes.data ?? []) as any[]) {
+  for (const p of nonProtectedProfiles) {
     if (p.id && p.full_name) nameById.set(p.id, p.full_name);
   }
 
@@ -213,13 +248,24 @@ export async function loadUnifiedEmployeeDataset(supabase: any): Promise<{
     }
   }
 
-  const nonProtectedProfiles = ((profilesRes.data ?? []) as any[]).filter(
-    (p) => !protectedIds.has(p.id),
-  );
   const kycSummaries = await loadKycSummaryMap(nonProtectedProfiles.map((p) => p.id));
 
   const workforceInputs: UnifiedWorkforceProfileInput[] = nonProtectedProfiles.map((p) => {
     const rel = relievedMap.get(p.id);
+    const visibleLeadId = redactActorIdForViewer(
+      p.reporting_lead_id ?? null,
+      protectedIds,
+      viewerIsSuperAdmin,
+    );
+    const visibleLeadName = visibleLeadId
+      ? redactActorNameForViewer(
+          visibleLeadId,
+          nameById.get(visibleLeadId) ?? null,
+          protectedIds,
+          viewerIsSuperAdmin,
+          null,
+        )
+      : null;
     return {
       id: p.id,
       employeeCode: p.employee_code ?? null,
@@ -236,8 +282,8 @@ export async function loadUnifiedEmployeeDataset(supabase: any): Promise<{
       departmentId: p.department_id ?? null,
       departmentName: p.department_id ? (deptMap.get(p.department_id) ?? null) : null,
       designation: p.designation ?? null,
-      reportingLeadId: p.reporting_lead_id ?? null,
-      reportingLeadName: p.reporting_lead_id ? (nameById.get(p.reporting_lead_id) ?? null) : null,
+      reportingLeadId: visibleLeadId,
+      reportingLeadName: visibleLeadName,
       hasRelievedCase: Boolean(rel),
       relievingEffectiveDate: rel?.relievingEffectiveDate ?? null,
       legalEmployer: rel?.legalEmployer ?? null,
@@ -248,7 +294,7 @@ export async function loadUnifiedEmployeeDataset(supabase: any): Promise<{
   const existingRecords: EmployeeRecordItem[] = schemaReady
     ? ((recsRes.data ?? []) as any[])
         .filter((r) => !r.profile_id || !protectedIds.has(r.profile_id))
-        .map(mapEmployeeRecordRow)
+        .map((r) => mapEmployeeRecordRow(r, { protectedIds, viewerIsSuperAdmin }))
     : [];
 
   const unified = mergeWorkforceAndRecords({

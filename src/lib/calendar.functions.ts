@@ -26,6 +26,11 @@ import {
   canManageCompanyCalendar,
   canViewAttendanceCycles,
 } from "./permissions";
+import {
+  redactActorIdForViewer,
+  redactActorNameForViewer,
+} from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 import { todayIso } from "./timezone";
 import { excludeProtectedAccounts } from "./work-type";
 
@@ -88,9 +93,11 @@ export async function loadCalendarOverridesSafe(
   supabase: LooseSupabase,
   fromIso: string,
   toIso: string,
+  viewerIsSuperAdmin = false,
 ): Promise<{ overrides: CalendarOverrideRecord[]; extendedSchema: boolean }> {
   const { isMissingSchemaResourceError } = await import("./schema-compat.server");
   const { loadProfileNames, nameOf } = await import("./profile-names.server");
+  const snapshot = await loadProtectedIdentitySnapshot();
 
   let extendedSchema = true;
   let rows: Record<string, unknown>[] = [];
@@ -133,7 +140,9 @@ export async function loadCalendarOverridesSafe(
       rawScope === "department" || rawScope === "work_type" || rawScope === "project"
         ? rawScope
         : "organization";
-    const updatedBy = (r["updated_by"] as string | null) ?? (r["created_by"] as string | null) ?? null;
+    const rawUpdatedBy =
+      (r["updated_by"] as string | null) ?? (r["created_by"] as string | null) ?? null;
+    const updatedBy = redactActorIdForViewer(rawUpdatedBy, snapshot.ids, viewerIsSuperAdmin);
 
     return {
       id: String(r["id"]),
@@ -149,7 +158,15 @@ export async function loadCalendarOverridesSafe(
       effectivePolicy: String(r["effective_policy"] ?? "standard_10_00_ist"),
       source: String(r["source"] ?? "manual"),
       updatedBy,
-      updatedByName: updatedBy ? nameOf(names, updatedBy) : null,
+      updatedByName: updatedBy
+        ? redactActorNameForViewer(
+            updatedBy,
+            nameOf(names, updatedBy),
+            snapshot.ids,
+            viewerIsSuperAdmin,
+            null,
+          )
+        : null,
       updatedAt: (r["updated_at"] as string | null) ?? (r["created_at"] as string | null) ?? null,
       createdAt: (r["created_at"] as string | null) ?? null,
     };
@@ -161,9 +178,11 @@ export async function loadCalendarOverridesSafe(
 async function loadCyclePeriodSafe(
   supabase: LooseSupabase,
   cycleKey: string,
+  viewerIsSuperAdmin = false,
 ): Promise<{ period: CyclePeriodRecord | null; schemaReady: boolean }> {
   const { isMissingSchemaResourceError } = await import("./schema-compat.server");
   const { loadProfileNames, nameOf } = await import("./profile-names.server");
+  const snapshot = await loadProtectedIdentitySnapshot();
 
   const res = await supabase
     .from("attendance_cycle_periods")
@@ -179,7 +198,8 @@ async function loadCyclePeriodSafe(
   }
   if (!res.data) return { period: null, schemaReady: true };
 
-  const finBy = res.data["finalized_by"] as string | null;
+  const rawFinBy = res.data["finalized_by"] as string | null;
+  const finBy = redactActorIdForViewer(rawFinBy, snapshot.ids, viewerIsSuperAdmin);
   const names = await loadProfileNames(supabase as never, finBy ? [finBy] : []);
 
   return {
@@ -190,7 +210,15 @@ async function loadCyclePeriodSafe(
       endDate: String(res.data["end_date"]),
       status: res.data["status"] === "finalized" ? "finalized" : "open",
       finalizedBy: finBy,
-      finalizedByName: finBy ? nameOf(names, finBy) : null,
+      finalizedByName: finBy
+        ? redactActorNameForViewer(
+            finBy,
+            nameOf(names, finBy),
+            snapshot.ids,
+            viewerIsSuperAdmin,
+            null,
+          )
+        : null,
       finalizedAt: (res.data["finalized_at"] as string | null) ?? null,
       notes: (res.data["notes"] as string | null) ?? null,
     },
@@ -242,8 +270,17 @@ export const getCompanyCalendarWorkspace = createServerFn({ method: "POST" })
     const [{ settings, schemaReady }, { overrides, extendedSchema }, { period: cyclePeriod }] =
       await Promise.all([
         loadCalendarSettingsSafe(supabase as unknown as LooseSupabase),
-        loadCalendarOverridesSafe(supabase as unknown as LooseSupabase, fetchFrom, fetchTo),
-        loadCyclePeriodSafe(supabase as unknown as LooseSupabase, prevCycle.key),
+        loadCalendarOverridesSafe(
+          supabase as unknown as LooseSupabase,
+          fetchFrom,
+          fetchTo,
+          actor.roles.includes("super_admin"),
+        ),
+        loadCyclePeriodSafe(
+          supabase as unknown as LooseSupabase,
+          prevCycle.key,
+          actor.roles.includes("super_admin"),
+        ),
       ]);
 
     const grid = buildCalendarMonthGrid(
@@ -532,10 +569,11 @@ export const saveCalendarDayOverride = createServerFn({ method: "POST" })
           ? `${data.label} on ${data.calendarDate} has been marked as a Company Holiday on the organisation calendar.`
           : `${data.calendarDate} has been scheduled as a Special Working Day${data.reason ? ` (${data.reason})` : ""}.`;
 
+      const notifActorId = protectedIds.has(userId) ? null : userId;
       for (const recipient of visibleRecipients) {
         const sent = await notify(supabaseAdmin, {
           userId: recipient.id,
-          actorId: userId,
+          actorId: notifActorId,
           type: notifType,
           title,
           body,
@@ -746,8 +784,17 @@ async function computeCycleDatasetForActor(
     reqRes,
   ] = await Promise.all([
     loadCalendarSettingsSafe(supabase as unknown as LooseSupabase),
-    loadCalendarOverridesSafe(supabase as unknown as LooseSupabase, cycle.startDate, cycle.endDate),
-    loadCyclePeriodSafe(supabase as unknown as LooseSupabase, cycle.key),
+    loadCalendarOverridesSafe(
+      supabase as unknown as LooseSupabase,
+      cycle.startDate,
+      cycle.endDate,
+      actor.roles.includes("super_admin"),
+    ),
+    loadCyclePeriodSafe(
+      supabase as unknown as LooseSupabase,
+      cycle.key,
+      actor.roles.includes("super_admin"),
+    ),
     loadProtectedAccountIds(supabase),
     supabaseAdmin.from("departments").select("id, name").order("name"),
     (supabaseAdmin as unknown as LooseSupabase)
@@ -1107,12 +1154,15 @@ export const getMyUpcomingCalendarHighlights = createServerFn({ method: "GET" })
       work_type: string | null;
     } | null;
 
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const viewerIsSuperAdmin = snapshot.ids.has(userId);
     const [{ settings }, { overrides }] = await Promise.all([
       loadCalendarSettingsSafe(supabase as unknown as LooseSupabase),
       loadCalendarOverridesSafe(
         supabase as unknown as LooseSupabase,
         todayIst,
         currentCycle.endDate > todayIst ? currentCycle.endDate : todayIst,
+        viewerIsSuperAdmin,
       ),
     ]);
 

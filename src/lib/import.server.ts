@@ -6,6 +6,7 @@
 // commits. Everything written carries source = 'import' so the Phase 5
 // automation rules can never see it.
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 
 export const FULL_DAY_MINUTES = 480;
 export const HALF_DAY_MINUTES = 240;
@@ -71,6 +72,7 @@ export async function commitImportBatch(batchId: string, actorId: string): Promi
   if (rowsError) throw rowsError;
   const rows = (rowsData ?? []) as unknown as StagedRow[];
 
+  const snapshot = await loadProtectedIdentitySnapshot();
   const { data: cellsData } = await supabaseAdmin
     .from("import_cells")
     .select("id, row_id, work_date, mapped_kind, work_mode, exception_type, half_day, calendar_kind, state")
@@ -98,9 +100,19 @@ export async function commitImportBatch(batchId: string, actorId: string): Promi
     }
 
     let userId = row.matched_user_id;
+    if (userId && snapshot.ids.has(userId)) {
+      userId = null;
+      summary.rowsSkipped += 1;
+      continue;
+    }
     if (!userId) {
       const email = typeof row.metadata?.["email"] === "string" ? (row.metadata["email"] as string) : null;
       userId = await resolveByEmail(email);
+      if (userId && snapshot.ids.has(userId)) {
+        userId = null;
+        summary.rowsSkipped += 1;
+        continue;
+      }
       if (userId) {
         await supabaseAdmin.from("import_rows").update({ matched_user_id: userId }).eq("id", row.id);
       }

@@ -1095,7 +1095,7 @@ function RequestsPage() {
                                     }
                                   />
                                   <span>
-                                    Confirm Super Admin finalized-cycle adjustment before approving.
+                                    Confirm authorized finalized-cycle adjustment before approving.
                                   </span>
                                 </label>
                               ) : null}
@@ -1536,7 +1536,7 @@ function RequestsPage() {
                   onChange={(e) => setWithdrawFinalizedConfirm(e.target.checked)}
                 />
                 <span>
-                  This date belongs to a finalized 27th–26th attendance cycle. Confirm Super Admin
+                  This date belongs to a finalized 27th–26th attendance cycle. Confirm authorized
                   finalized-cycle override before withdrawing.
                 </span>
               </label>

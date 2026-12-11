@@ -2,6 +2,8 @@ import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { requirePermission } from "./actor.server";
 import { APP_ROLES, canAssignRole, type AppRole } from "./permissions";
+import { redactActorColumns } from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 
 export type InviteDraft = {
   email: string;
@@ -24,13 +26,28 @@ export const listInvitations = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     await requirePermission(context.supabase, context.userId, "invitations:read:all");
-    const { data, error } = await context.supabase
-      .from("invitations")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(500);
+    const { loadActor } = await import("./actor.server");
+    const [actor, snapshot, { data, error }] = await Promise.all([
+      loadActor(context.supabase, context.userId),
+      loadProtectedIdentitySnapshot(),
+      context.supabase
+        .from("invitations")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(500),
+    ]);
     if (error) throw error;
-    return data;
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    return (data ?? [])
+      .filter((row) => {
+        if (viewerIsSuperAdmin) return true;
+        if (row.role === "super_admin") return false;
+        if (row.invited_user_id && snapshot.ids.has(row.invited_user_id)) return false;
+        return true;
+      })
+      .map((row) =>
+        redactActorColumns(row, ["created_by", "reporting_lead_id"], snapshot.ids, viewerIsSuperAdmin),
+      );
   });
 
 export const getInvitationStats = createServerFn({ method: "GET" })

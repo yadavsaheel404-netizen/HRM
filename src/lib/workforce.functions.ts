@@ -27,6 +27,12 @@ import {
   loadProfileWorkTypes,
   loadProtectedAccountIds,
 } from "./work-type.server";
+import {
+  isSuperAdminIdentityLabel,
+  redactActorIdForViewer,
+  redactActorNameForViewer,
+} from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 import { todayIso } from "./timezone";
 
 
@@ -82,13 +88,26 @@ export const getOrgReference = createServerFn({ method: "GET" })
 export const getMyProfile = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await context.supabase
-      .from("profiles")
-      .select(PROFILE_SELECT)
-      .eq("id", context.userId)
-      .maybeSingle();
+    const [actor, snapshot, { data, error }] = await Promise.all([
+      loadActor(context.supabase, context.userId),
+      loadProtectedIdentitySnapshot(),
+      context.supabase
+        .from("profiles")
+        .select(PROFILE_SELECT)
+        .eq("id", context.userId)
+        .maybeSingle(),
+    ]);
     if (error) rethrowDbError("Loading your profile failed", error);
-    return data;
+    if (!data) return null;
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    return {
+      ...data,
+      reporting_lead_id: redactActorIdForViewer(
+        data.reporting_lead_id,
+        snapshot.ids,
+        viewerIsSuperAdmin,
+      ),
+    };
   });
 
 /** Enriched self-profile bundle for the 6-section Unified Profile view (`/onboarding`). */
@@ -132,21 +151,43 @@ export const getMyUnifiedProfile = createServerFn({ method: "GET" })
       .map((dm) => deptMap.get(dm.department_id))
       .filter((d): d is NonNullable<typeof d> => Boolean(d));
 
+    const [snapshot, reportingLeadNames] = await Promise.all([
+      loadProtectedIdentitySnapshot(),
+      profile.reporting_lead_id
+        ? loadProfileNames(supabase, [profile.reporting_lead_id])
+        : Promise.resolve(new Map()),
+    ]);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const visibleReportingLeadId = redactActorIdForViewer(
+      profile.reporting_lead_id,
+      snapshot.ids,
+      viewerIsSuperAdmin,
+    );
+
     let reportingLead: { id: string; fullName: string; designation: string | null } | null = null;
-    if (profile.reporting_lead_id) {
-      const names = await loadProfileNames(supabase, [profile.reporting_lead_id]);
-      const resolved = names.get(profile.reporting_lead_id);
-      if (resolved) {
+    if (visibleReportingLeadId) {
+      const resolved = reportingLeadNames.get(visibleReportingLeadId);
+      const visibleLeadName = redactActorNameForViewer(
+        visibleReportingLeadId,
+        resolved?.fullName,
+        snapshot.ids,
+        viewerIsSuperAdmin,
+        null,
+      );
+      if (resolved && visibleLeadName) {
         reportingLead = {
-          id: profile.reporting_lead_id,
-          fullName: resolved.fullName,
+          id: visibleReportingLeadId,
+          fullName: visibleLeadName,
           designation: resolved.designation ?? null,
         };
       }
     }
 
     return {
-      profile,
+      profile: {
+        ...profile,
+        reporting_lead_id: visibleReportingLeadId,
+      },
       roles: actor.roles,
       department,
       reportingLead,
@@ -157,7 +198,7 @@ export const getMyUnifiedProfile = createServerFn({ method: "GET" })
       missingReportingLead: needsReportingLead({
         roles: actor.roles,
         employmentStatus: profile.employment_status,
-        reportingLeadId: profile.reporting_lead_id,
+        reportingLeadId: visibleReportingLeadId,
       }),
     };
   });
@@ -207,7 +248,12 @@ export const listWorkforce = createServerFn({ method: "GET" })
     const profiles = excludeProtectedAccounts(scopedProfiles, protectedIds);
 
     const deptMap = new Map((departments ?? []).map((d) => [d.id, d.name]));
-    const nameMap = new Map((rawProfiles ?? []).map((p) => [p.id, p.full_name]));
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const nameMap = new Map(
+      (rawProfiles ?? [])
+        .filter((p) => !protectedIds.has(p.id) && !isSuperAdminIdentityLabel(p.full_name))
+        .map((p) => [p.id, p.full_name]),
+    );
     const roleMap = new Map<string, string[]>();
     for (const row of roles ?? []) {
       roleMap.set(row.user_id, [...(roleMap.get(row.user_id) ?? []), row.role]);
@@ -269,10 +315,15 @@ export const listWorkforce = createServerFn({ method: "GET" })
     return profiles.map((profile) => {
       const personRoles = roleMap.get(profile.id) ?? [];
       const isSelf = profile.id === context.userId;
+      const visibleLeadId = redactActorIdForViewer(
+        profile.reporting_lead_id,
+        protectedIds,
+        viewerIsSuperAdmin,
+      );
       const missingLead = needsReportingLead({
         roles: personRoles,
         employmentStatus: profile.employment_status,
-        reportingLeadId: profile.reporting_lead_id,
+        reportingLeadId: visibleLeadId,
       });
 
       const kyc = kycStateMap.get(profile.id) ?? {
@@ -331,12 +382,21 @@ export const listWorkforce = createServerFn({ method: "GET" })
 
       return {
         ...profile,
+        reporting_lead_id: visibleLeadId,
         personal_email: allowSensitivePii || isSelf ? profile.personal_email : null,
         date_of_birth: allowSensitivePii || isSelf ? profile.date_of_birth : null,
         current_address: allowSensitivePii || isSelf ? profile.current_address : null,
         permanent_address: allowSensitivePii || isSelf ? profile.permanent_address : null,
         department_name: profile.department_id ? (deptMap.get(profile.department_id) ?? null) : null,
-        reporting_lead_name: profile.reporting_lead_id ? (nameMap.get(profile.reporting_lead_id) ?? null) : null,
+        reporting_lead_name: visibleLeadId
+          ? redactActorNameForViewer(
+            visibleLeadId,
+            nameMap.get(visibleLeadId) ?? null,
+            protectedIds,
+            viewerIsSuperAdmin,
+            null,
+          )
+          : null,
         work_type: workTypes.map.get(profile.id) ?? null,
         roles: personRoles,
         missingReportingLead: missingLead,
@@ -428,9 +488,24 @@ export const getWorkforceMember = createServerFn({ method: "GET" })
     const isFounderOnly =
       actor.roles.includes("founder") && !actor.roles.some((r) => r !== "founder");
 
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    if (data.id !== context.userId && !viewerIsSuperAdmin) {
+      const targetProtected = await isProtectedAccountId(context.supabase, data.id);
+      if (targetProtected) {
+        throw new Error("This person is not visible to you.");
+      }
+    }
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const visibleReportingLeadId = redactActorIdForViewer(
+      rawProfile.reporting_lead_id,
+      snapshot.ids,
+      viewerIsSuperAdmin,
+    );
+
     // Redact sensitive PII fields on the server when caller is not Self, HR, or Super Admin
     const profile = {
       ...rawProfile,
+      reporting_lead_id: visibleReportingLeadId,
       personal_email: canSeeSensitivePii ? rawProfile.personal_email : null,
       date_of_birth: canSeeSensitivePii ? rawProfile.date_of_birth : null,
       current_address: canSeeSensitivePii ? rawProfile.current_address : null,
@@ -475,13 +550,20 @@ export const getWorkforceMember = createServerFn({ method: "GET" })
       .filter((d): d is NonNullable<typeof d> => Boolean(d));
 
     let reportingLead: { id: string; fullName: string; designation: string | null } | null = null;
-    if (profile.reporting_lead_id) {
-      const names = await loadProfileNames(context.supabase, [profile.reporting_lead_id]);
-      const resolved = names.get(profile.reporting_lead_id);
-      if (resolved) {
+    if (visibleReportingLeadId) {
+      const names = await loadProfileNames(context.supabase, [visibleReportingLeadId]);
+      const resolved = names.get(visibleReportingLeadId);
+      const visibleLeadName = redactActorNameForViewer(
+        visibleReportingLeadId,
+        resolved?.fullName,
+        snapshot.ids,
+        viewerIsSuperAdmin,
+        null,
+      );
+      if (resolved && visibleLeadName) {
         reportingLead = {
-          id: profile.reporting_lead_id,
-          fullName: resolved.fullName,
+          id: visibleReportingLeadId,
+          fullName: visibleLeadName,
           designation: resolved.designation ?? null,
         };
       }
@@ -504,10 +586,21 @@ export const getWorkforceMember = createServerFn({ method: "GET" })
         .eq("user_id", data.id)
         .maybeSingle(),
     ]);
+    const visibleWorkTypeAssignedBy = redactActorIdForViewer(
+      workTypeAssignment.assignedBy,
+      snapshot.ids,
+      viewerIsSuperAdmin,
+    );
     let workTypeAssignedByName: string | null = null;
-    if (workTypeAssignment.assignedBy) {
-      const names = await loadProfileNames(context.supabase, [workTypeAssignment.assignedBy]);
-      workTypeAssignedByName = names.get(workTypeAssignment.assignedBy)?.fullName ?? null;
+    if (visibleWorkTypeAssignedBy) {
+      const names = await loadProfileNames(context.supabase, [visibleWorkTypeAssignedBy]);
+      workTypeAssignedByName = redactActorNameForViewer(
+        visibleWorkTypeAssignedBy,
+        names.get(visibleWorkTypeAssignedBy)?.fullName ?? null,
+        snapshot.ids,
+        viewerIsSuperAdmin,
+        null,
+      );
     }
     const annotationAllocations = annotation.allocations.filter(
       (a) => a.projectWorkType === "annotation",
@@ -559,7 +652,7 @@ export const getWorkforceMember = createServerFn({ method: "GET" })
       missingReportingLead: needsReportingLead({
         roles: targetRoles,
         employmentStatus: profile.employment_status,
-        reportingLeadId: profile.reporting_lead_id,
+        reportingLeadId: visibleReportingLeadId,
       }),
     };
   });
@@ -723,6 +816,13 @@ export const reviewProfile = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "documents:verify:all");
+    const actor = await loadActor(supabase, userId);
+    if (data.userId !== userId && !actor.roles.includes("super_admin")) {
+      const targetProtected = await isProtectedAccountId(supabase, data.userId);
+      if (targetProtected) {
+        throw new Error("Employee profile could not be found.");
+      }
+    }
 
     const { error } = await supabase
       .from("profiles")
@@ -1046,6 +1146,12 @@ export const getProfileDocuments = createServerFn({ method: "GET" })
           "Forbidden: sensitive employee documents can only be viewed by the employee, HR, or Super Admin.",
         );
       }
+      if (!actor.roles.includes("super_admin")) {
+        const targetProtected = await isProtectedAccountId(context.supabase, data.userId);
+        if (targetProtected) {
+          throw new Error("Employee profile could not be found.");
+        }
+      }
     }
     const { data: documents, error } = await context.supabase
       .from("documents")
@@ -1361,6 +1467,12 @@ export const reactivateEmployee = createServerFn({ method: "POST" })
       !actor.roles.includes("admin")
     ) {
       throw new Error("Only HR, Admin, or Super Admin can reactivate employees.");
+    }
+    if (data.userId !== userId && !actor.roles.includes("super_admin")) {
+      const targetProtected = await isProtectedAccountId(supabase, data.userId);
+      if (targetProtected) {
+        throw new Error("Employee profile could not be found.");
+      }
     }
 
     const { error } = await supabase

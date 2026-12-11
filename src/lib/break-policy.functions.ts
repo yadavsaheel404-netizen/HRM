@@ -7,6 +7,10 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { canManageCompanyCalendar } from "./permissions";
+import {
+  redactActorIdForViewer,
+  redactActorNameForViewer,
+} from "./privacy/super-admin-anonymity";
 import { todayIso } from "./timezone";
 import {
   computeMiddayBreakImpact,
@@ -139,14 +143,28 @@ export const getBreakPolicyWorkspace = createServerFn({ method: "GET" })
     );
     const names = creatorIds.length > 0 ? await loadProfileNames(supabase, creatorIds) : new Map();
 
-    const decorated = policies.map((p) => ({
-      ...p,
-      createdByName: p.createdBy
-        ? !isSuperAdmin && protectedIds.has(p.createdBy)
-          ? "System Administrator"
-          : nameOf(names, p.createdBy)
-        : "System",
-    }));
+    const decorated = policies
+      .filter((p) => isSuperAdmin || !(p.scope === "employee" && p.userId && protectedIds.has(p.userId)))
+      .map((p) => {
+        const visibleCreatedBy = redactActorIdForViewer(p.createdBy, protectedIds, isSuperAdmin);
+        const visibleCreatedByName = visibleCreatedBy
+          ? redactActorNameForViewer(
+              visibleCreatedBy,
+              nameOf(names, visibleCreatedBy),
+              protectedIds,
+              isSuperAdmin,
+              null,
+            )
+          : p.createdBy
+            ? null
+            : "System";
+        return {
+          ...p,
+          createdBy: visibleCreatedBy,
+          userId: redactActorIdForViewer(p.userId, protectedIds, isSuperAdmin),
+          createdByName: visibleCreatedByName,
+        };
+      });
 
     const activeOrgBreaksToday = resolveApplicableBreakPolicies(decorated, today);
 

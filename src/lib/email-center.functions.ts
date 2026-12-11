@@ -20,6 +20,8 @@ import {
   verifySmtpConnection,
 } from "./recruitment/email-transport.server";
 import { isMissingSchemaResourceError } from "./schema-compat.server";
+import { redactActorColumns, redactActorIdForViewer } from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 
 function isAcceptedDeliveryStatus(status: string | null | undefined): boolean {
   return (
@@ -52,8 +54,16 @@ export const getEmailCenterData = createServerFn({ method: "GET" })
 
     const providerStatus = inspectEmailProviderConfig();
 
-    const [templatesRes, messagesRes, candidatesRes, { data: departments }, employeesRes, { data: superAdminRows }] =
+    const [
+      snapshot,
+      templatesRes,
+      messagesRes,
+      candidatesRes,
+      { data: departments },
+      employeesRes,
+    ] =
       await Promise.all([
+        loadProtectedIdentitySnapshot(),
         supabase.from("email_templates").select("*").order("name"),
         supabase
           .from("email_messages")
@@ -80,8 +90,8 @@ export const getEmailCenterData = createServerFn({ method: "GET" })
               .order("full_name")
               .limit(300)
           : Promise.resolve({ data: [], error: null }),
-        supabase.from("user_roles").select("user_id").eq("role", "super_admin"),
       ]);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
 
     const schemaReady =
       (!templatesRes.error || !isMissingSchemaResourceError(templatesRes.error)) &&
@@ -142,9 +152,8 @@ export const getEmailCenterData = createServerFn({ method: "GET" })
       joiningDate: c.available_joining_date,
     }));
 
-    const superAdminIds = new Set((superAdminRows ?? []).map((r) => r.user_id));
     const employees = (employeesRes?.error ? [] : (employeesRes?.data ?? []))
-      .filter((p: any) => !superAdminIds.has(p.id) && p.id !== userId)
+      .filter((p: any) => !snapshot.ids.has(p.id) && p.id !== userId)
       .map((p: any) => ({
         id: p.id,
         employeeCode: p.employee_code ?? "—",
@@ -156,7 +165,18 @@ export const getEmailCenterData = createServerFn({ method: "GET" })
         employmentStatus: p.employment_status,
       }));
 
-    const messages = messagesRes.data ?? [];
+    const messages = (messagesRes.data ?? []).map((m) =>
+      redactActorColumns(
+        m,
+        ["sent_by"],
+        snapshot.ids,
+        viewerIsSuperAdmin,
+      ),
+    );
+    const safeTemplates = templates.map((t: any) => ({
+      ...t,
+      updated_by: redactActorIdForViewer(t.updated_by ?? null, snapshot.ids, viewerIsSuperAdmin),
+    }));
     const acceptedCount = messages.filter(
       (m) => m.status === "accepted_by_smtp" || m.status === "sent",
     ).length;
@@ -177,7 +197,7 @@ export const getEmailCenterData = createServerFn({ method: "GET" })
       actorContact: `${actor.fullName} (${actor.workEmail})`,
       providerStatus,
       supportedVariables: [...SUPPORTED_EMAIL_VARIABLES],
-      templates,
+      templates: safeTemplates,
       messages,
       stats,
       candidates,

@@ -11,6 +11,12 @@ import {
 } from "./permissions";
 import { loadProfileNames, nameOf } from "./profile-names.server";
 import {
+  isSuperAdminIdentityLabel,
+  redactActorIdForViewer,
+  redactActorNameForViewer,
+} from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
+import {
   summariseCandidateImport,
   validateCandidateImport,
   type CandidateColumnMapping,
@@ -36,6 +42,7 @@ export const listCandidates = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
+    const actor = await loadActor(supabase, userId);
     await requirePermission(supabase, userId, "recruitment:read:all");
 
     const [
@@ -117,15 +124,38 @@ export const listCandidates = createServerFn({ method: "GET" })
       );
     }
 
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
     const deptMap = new Map((departments ?? []).map((d) => [d.id, d.name]));
-    const hrNameMap = new Map((profiles ?? []).map((p) => [p.id, p.full_name]));
+    const hrNameMap = new Map(
+      (profiles ?? [])
+        .filter((p) => !snapshot.ids.has(p.id) && !isSuperAdminIdentityLabel(p.full_name))
+        .map((p) => [p.id, p.full_name]),
+    );
 
-    const candidates = (candidatesRes.data ?? []).map((c) => ({
-      ...c,
-      departmentName: c.department_id ? (deptMap.get(c.department_id) ?? null) : null,
-      assignedHrName: c.assigned_hr_id ? (hrNameMap.get(c.assigned_hr_id) ?? null) : null,
-      upcomingInterviewsCount: interviewCountByCandidate.get(c.id) ?? 0,
-    }));
+    const candidates = (candidatesRes.data ?? []).map((c) => {
+      const visibleAssignedHrId = redactActorIdForViewer(
+        c.assigned_hr_id,
+        snapshot.ids,
+        viewerIsSuperAdmin,
+      );
+      return {
+        ...c,
+        created_by: redactActorIdForViewer(c.created_by, snapshot.ids, viewerIsSuperAdmin),
+        assigned_hr_id: visibleAssignedHrId,
+        departmentName: c.department_id ? (deptMap.get(c.department_id) ?? null) : null,
+        assignedHrName: visibleAssignedHrId
+          ? redactActorNameForViewer(
+            visibleAssignedHrId,
+            hrNameMap.get(visibleAssignedHrId) ?? null,
+            snapshot.ids,
+            viewerIsSuperAdmin,
+            null,
+          )
+          : null,
+        upcomingInterviewsCount: interviewCountByCandidate.get(c.id) ?? 0,
+      };
+    });
 
     const kpis = calculateRecruitmentKpis(candidates, activeInterviews.length);
 
@@ -204,11 +234,11 @@ export const getCandidateDetail = createServerFn({ method: "POST" })
         .order("submitted_at", { ascending: false }),
       hasEmailsRead
         ? supabase
-            .from("email_messages")
-            .select("*")
-            .eq("candidate_id", data.candidateId)
-            .order("created_at", { ascending: false })
-            .limit(40)
+          .from("email_messages")
+          .select("*")
+          .eq("candidate_id", data.candidateId)
+          .order("created_at", { ascending: false })
+          .limit(40)
         : Promise.resolve({ data: [], error: null }),
       supabase.from("departments").select("id, name, code").order("name"),
       supabase
@@ -227,10 +257,10 @@ export const getCandidateDetail = createServerFn({ method: "POST" })
         .order("full_name"),
       actor.permissions.includes("invitations:read:all")
         ? supabase
-            .from("invitations")
-            .select("id, status, sent_at, accepted_at, invited_user_id")
-            .order("created_at", { ascending: false })
-            .limit(300)
+          .from("invitations")
+          .select("id, status, sent_at, accepted_at, invited_user_id")
+          .order("created_at", { ascending: false })
+          .limit(300)
         : Promise.resolve({ data: [], error: null }),
     ]);
 
@@ -289,37 +319,113 @@ export const getCandidateDetail = createServerFn({ method: "POST" })
       ? ((invitationRes.data ?? []).find((i) => i.id === candidate.converted_invitation_id) ?? null)
       : null;
 
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const visibleCreatedBy = redactActorIdForViewer(
+      candidate.created_by,
+      snapshot.ids,
+      viewerIsSuperAdmin,
+    );
+    const visibleAssignedHrId = redactActorIdForViewer(
+      candidate.assigned_hr_id,
+      snapshot.ids,
+      viewerIsSuperAdmin,
+    );
+
     return {
       accessMode: hasFullRecruitmentRead ? ("full" as const) : ("assigned_interviewer" as const),
       emailProvider: inspectEmailProviderConfig(),
       candidate: {
         ...candidate,
+        created_by: visibleCreatedBy,
+        assigned_hr_id: visibleAssignedHrId,
         // Redact compensation expectations for non-HR assigned interviewers
         expected_ctc: hasFullRecruitmentRead ? candidate.expected_ctc : null,
         departmentName: candidate.department_id
           ? (deptMap.get(candidate.department_id) ?? null)
           : null,
-        assignedHrName: candidate.assigned_hr_id
-          ? nameOf(namesMap, candidate.assigned_hr_id)
+        assignedHrName: visibleAssignedHrId
+          ? redactActorNameForViewer(
+            visibleAssignedHrId,
+            nameOf(namesMap, visibleAssignedHrId),
+            snapshot.ids,
+            viewerIsSuperAdmin,
+            null,
+          )
           : null,
       },
       linkedInvitation,
-      activities: (activities ?? []).map((a) => ({
-        ...a,
-        actorName: a.actor_id ? nameOf(namesMap, a.actor_id) : "System",
-      })),
-      interviews: visibleInterviews.map((iv) => ({
-        ...iv,
-        officeName: iv.office_location_id ? (officeMap.get(iv.office_location_id) ?? null) : null,
-        interviewerNames: (iv.interviewer_ids ?? []).map((id) => ({
-          id,
-          name: nameOf(namesMap, id),
-        })),
-      })),
-      feedback: visibleFeedback.map((fb) => ({
-        ...fb,
-        interviewerName: nameOf(namesMap, fb.interviewer_id),
-      })),
+      activities: (activities ?? []).map((a) => {
+        const visibleActorId = redactActorIdForViewer(
+          a.actor_id,
+          snapshot.ids,
+          viewerIsSuperAdmin,
+        );
+        return {
+          ...a,
+          actor_id: visibleActorId,
+          actorName: visibleActorId
+            ? redactActorNameForViewer(
+              visibleActorId,
+              nameOf(namesMap, visibleActorId),
+              snapshot.ids,
+              viewerIsSuperAdmin,
+              "System",
+            )
+            : "System",
+        };
+      }),
+      interviews: visibleInterviews.map((iv) => {
+        const visibleInterviewerIds = (iv.interviewer_ids ?? []).filter(
+          (id: string) => viewerIsSuperAdmin || !snapshot.ids.has(id),
+        );
+        return {
+          ...iv,
+          scheduled_by: redactActorIdForViewer(
+            iv.scheduled_by,
+            snapshot.ids,
+            viewerIsSuperAdmin,
+          ),
+          lead_interviewer_id: redactActorIdForViewer(
+            iv.lead_interviewer_id,
+            snapshot.ids,
+            viewerIsSuperAdmin,
+          ),
+          interviewer_ids: visibleInterviewerIds,
+          officeName: iv.office_location_id ? (officeMap.get(iv.office_location_id) ?? null) : null,
+          interviewerNames: visibleInterviewerIds.map((id: string) => ({
+            id,
+            name:
+              redactActorNameForViewer(
+                id,
+                nameOf(namesMap, id),
+                snapshot.ids,
+                viewerIsSuperAdmin,
+                "System",
+              ) ?? "System",
+          })),
+        };
+      }),
+      feedback: visibleFeedback.map((fb) => {
+        const visibleInterviewerId = redactActorIdForViewer(
+          fb.interviewer_id,
+          snapshot.ids,
+          viewerIsSuperAdmin,
+        );
+        return {
+          ...fb,
+          interviewer_id: visibleInterviewerId,
+          interviewerName: visibleInterviewerId
+            ? (redactActorNameForViewer(
+              visibleInterviewerId,
+              nameOf(namesMap, visibleInterviewerId),
+              snapshot.ids,
+              viewerIsSuperAdmin,
+              "System",
+            ) ?? "System")
+            : "System",
+        };
+      }),
       emails: emailsRes.error ? [] : (emailsRes.data ?? []),
       departments: departments ?? [],
       offices: offices ?? [],
@@ -529,9 +635,10 @@ export const updateCandidateStage = createServerFn({ method: "POST" })
     if (current.assigned_hr_id && current.assigned_hr_id !== userId) {
       try {
         const { notify } = await import("./daily-queries.server");
+        const snapshot = await loadProtectedIdentitySnapshot();
         await notify(supabase, {
           userId: current.assigned_hr_id,
-          actorId: userId,
+          actorId: snapshot.ids.has(userId) ? null : userId,
           type: "candidate.status_changed",
           title: `Candidate moved to ${check.toStatus.replace(/_/g, " ")}: ${current.full_name}`,
           body: data.note?.trim() || null,
@@ -1053,6 +1160,7 @@ export const listCandidateImportBatches = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
+    const actor = await loadActor(supabase, userId);
     await requirePermission(supabase, userId, "recruitment:read:all");
 
     const { data, error } = await supabase

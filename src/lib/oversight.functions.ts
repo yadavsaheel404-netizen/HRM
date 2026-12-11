@@ -28,13 +28,14 @@ export const getOversight = createServerFn({ method: "POST" })
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "attendance:read:team");
     const actor = await loadActor(supabase, userId);
-    const filter = defaultRange(data);
     const scope = actor.permissions.includes("attendance:read:all")
       ? null
       : await resolveSupervisorScope(supabase, userId, actor.roles);
+    const filter = defaultRange(data);
     const monitoring = await loadOversightMonitoring(supabase, filter, {
       scopedUserIds: scope?.scopedUserIds ?? null,
       includeUnrecordedSingleDay: filter.from === filter.to,
+      viewerIsSuperAdmin: actor.roles.includes("super_admin"),
     });
     return {
       filter,
@@ -55,28 +56,38 @@ export const listTeamEods = createServerFn({ method: "POST" })
       ? null
       : await resolveSupervisorScope(supabase, userId, actor.roles);
     const filter = defaultRange(data);
-    const { data: rawRows, error } = await supabase
-      .from("eod_reports")
-      .select(
-        "id, day_id, user_id, work_date, highlights, challenges, tomorrow_plan, support_needed, metrics, status, submitted_at, reviewed_by, reviewed_at, review_note",
-      )
-      .gte("work_date", filter.from)
-      .lte("work_date", filter.to)
-      .neq("user_id", userId)
-      .order("work_date", { ascending: false })
-      .limit(200);
+    const { excludeProtectedAccounts } = await import("./work-type");
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const { redactActorIdForViewer, redactActorNameForViewer } = await import(
+      "./privacy/super-admin-anonymity"
+    );
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const [protectedIds, { data: rawRows, error }] = await Promise.all([
+      loadProtectedAccountIds(supabase),
+      supabase
+        .from("eod_reports")
+        .select(
+          "id, day_id, user_id, work_date, highlights, challenges, tomorrow_plan, support_needed, metrics, status, submitted_at, reviewed_by, reviewed_at, review_note",
+        )
+        .gte("work_date", filter.from)
+        .lte("work_date", filter.to)
+        .neq("user_id", userId)
+        .order("work_date", { ascending: false })
+        .limit(200),
+    ]);
     if (error) throw error;
+    const nonProtectedRows = excludeProtectedAccounts(rawRows ?? [], protectedIds);
     const rows = scope
-      ? (rawRows ?? []).filter((r) => scope.scopedUserIds.has(r.user_id))
-      : (rawRows ?? []);
+      ? nonProtectedRows.filter((r) => scope.scopedUserIds.has(r.user_id))
+      : nonProtectedRows;
 
-    const ids = (rows ?? []).map((r) => r.id);
+    const ids = rows.map((r) => r.id);
     type EodEvent = {
       id: string;
       entity_id: string;
       action: string;
       note: string | null;
-      reviewer_id: string;
+      reviewer_id: string | null;
       created_at: string;
       profiles: { full_name?: string } | null;
     };
@@ -90,25 +101,35 @@ export const listTeamEods = createServerFn({ method: "POST" })
         .order("created_at", { ascending: false })
       : { data: [] as unknown[] };
 
-    // profile_names() keeps author and reviewer names visible even when the
-    // viewer has no direct RLS access to those profile rows.
     const names = await loadProfileNames(supabase, [
-      ...(rows ?? []).map((r) => r.user_id),
-      ...((events ?? []) as { reviewer_id: string }[]).map((e) => e.reviewer_id),
+      ...rows.map((r) => r.user_id),
+      ...((events ?? []) as { reviewer_id: string }[])
+        .map((e) => e.reviewer_id)
+        .filter((id) => viewerIsSuperAdmin || !protectedIds.has(id)),
     ]);
 
     const grouped: Record<string, EodEvent[]> = {};
     for (const event of (events ?? []) as Omit<EodEvent, "profiles">[]) {
+      const safeReviewerId = redactActorIdForViewer(event.reviewer_id, protectedIds, viewerIsSuperAdmin);
+      const safeReviewerName = redactActorNameForViewer(
+        event.reviewer_id,
+        safeReviewerId ? nameOf(names, safeReviewerId) : null,
+        protectedIds,
+        viewerIsSuperAdmin,
+        null,
+      );
       (grouped[event.entity_id] ??= []).push({
         ...event,
-        profiles: { full_name: nameOf(names, event.reviewer_id) },
+        reviewer_id: safeReviewerId,
+        profiles: safeReviewerName ? { full_name: safeReviewerName } : null,
       });
     }
 
     return {
       filter,
-      reports: (rows ?? []).map((r) => ({
+      reports: rows.map((r) => ({
         ...r,
+        reviewed_by: redactActorIdForViewer(r.reviewed_by, protectedIds, viewerIsSuperAdmin),
         profiles: { full_name: nameOf(names, r.user_id) },
         events: grouped[r.id] ?? [],
       })),
@@ -192,15 +213,17 @@ export const reviewEodReport = createServerFn({ method: "POST" })
 
     const { loadProtectedAccountIds } = await import("./work-type.server");
     const protectedIds = await loadProtectedAccountIds(supabase);
-    const reviewerLabel = protectedIds.has(userId)
-      ? "System Administrator"
-      : (me?.full_name ?? "Your lead");
+    const actorIsProtected = protectedIds.has(userId);
+    const recipientIsProtected = protectedIds.has(report.user_id);
 
     const notified = await notify(supabase, {
       userId: report.user_id,
-      actorId: userId,
+      actorId: actorIsProtected && !recipientIsProtected ? null : userId,
       type: `eod.${action}`,
-      title: `${reviewerLabel} reviewed your ${report.work_date} EOD report`,
+      title:
+        actorIsProtected && !recipientIsProtected
+          ? `Your ${report.work_date} EOD report was reviewed`
+          : `${me?.full_name ?? "Your lead"} reviewed your ${report.work_date} EOD report`,
       body: `${action.replace(/_/g, " ")}${data.note?.trim() ? `: ${data.note.trim()}` : ""}`,
       entityType: "eod_report",
       entityId: report.id,
@@ -229,34 +252,64 @@ export const listReviewEvents = createServerFn({ method: "POST" })
     return input;
   })
   .handler(async ({ data, context }) => {
-    const { data: rows, error } = await context.supabase
-      .from("review_events")
-      .select("id, entity_type, entity_id, action, note, reviewer_id, created_at")
-      .eq("subject_user_id", data.userId)
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (error) throw error;
-    const names = await loadProfileNames(
-      context.supabase,
-      (rows ?? []).map((r) => r.reviewer_id),
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const { redactActorIdForViewer, redactActorNameForViewer } = await import(
+      "./privacy/super-admin-anonymity"
     );
-    return (rows ?? []).map((r) => ({
-      ...r,
-      profiles: { full_name: nameOf(names, r.reviewer_id) },
-    }));
+    const [actor, protectedIds, { data: rows, error }] = await Promise.all([
+      loadActor(context.supabase, context.userId),
+      loadProtectedAccountIds(context.supabase),
+      context.supabase
+        .from("review_events")
+        .select("id, entity_type, entity_id, action, note, reviewer_id, created_at")
+        .eq("subject_user_id", data.userId)
+        .order("created_at", { ascending: false })
+        .limit(100),
+    ]);
+    if (error) throw error;
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const visibleReviewerIds = (rows ?? [])
+      .map((r) => r.reviewer_id)
+      .filter((id) => viewerIsSuperAdmin || !protectedIds.has(id));
+    const names = await loadProfileNames(context.supabase, visibleReviewerIds);
+    return (rows ?? []).map((r) => {
+      const safeReviewerId = redactActorIdForViewer(r.reviewer_id, protectedIds, viewerIsSuperAdmin);
+      const safeName = redactActorNameForViewer(
+        r.reviewer_id,
+        safeReviewerId ? nameOf(names, safeReviewerId) : null,
+        protectedIds,
+        viewerIsSuperAdmin,
+        null,
+      );
+      return {
+        ...r,
+        reviewer_id: safeReviewerId,
+        profiles: safeName ? { full_name: safeName } : null,
+      };
+    });
 
   });
 
 export const listAnnouncements = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await context.supabase
-      .from("announcements")
-      .select("id, title, body, audience, published, published_at, created_by")
-      .order("published_at", { ascending: false })
-      .limit(50);
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const { redactActorIdForViewer } = await import("./privacy/super-admin-anonymity");
+    const [actor, protectedIds, { data, error }] = await Promise.all([
+      loadActor(context.supabase, context.userId),
+      loadProtectedAccountIds(context.supabase),
+      context.supabase
+        .from("announcements")
+        .select("id, title, body, audience, published, published_at, created_by")
+        .order("published_at", { ascending: false })
+        .limit(50),
+    ]);
     if (error) throw error;
-    return data ?? [];
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    return (data ?? []).map((row) => ({
+      ...row,
+      created_by: redactActorIdForViewer(row.created_by, protectedIds, viewerIsSuperAdmin),
+    }));
   });
 
 export const publishAnnouncement = createServerFn({ method: "POST" })
@@ -290,10 +343,13 @@ export const listAuditLog = createServerFn({ method: "GET" })
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "audit:read:all");
     const { loadActor } = await import("./actor.server");
-    const { loadProtectedAccountIds, maskProtectedAuditActor } = await import("./work-type.server");
-    const [actor, protectedIds, { data, error }] = await Promise.all([
+    const { loadProtectedIdentitySnapshot } = await import("./privacy/super-admin-anonymity.server");
+    const { isProtectedAuditRow, sanitizeAuditDetailForViewer } = await import(
+      "./privacy/super-admin-anonymity"
+    );
+    const [actor, snapshot, { data, error }] = await Promise.all([
       loadActor(supabase, userId),
-      loadProtectedAccountIds(supabase),
+      loadProtectedIdentitySnapshot(),
       supabase
         .from("audit_logs")
         .select("id, actor_id, actor_email, action, entity_type, entity_id, detail, created_at")
@@ -302,7 +358,12 @@ export const listAuditLog = createServerFn({ method: "GET" })
     ]);
     if (error) throw error;
     const isSuperAdmin = actor.roles.includes("super_admin");
-    return (data ?? []).map((row) => maskProtectedAuditActor(row, protectedIds, isSuperAdmin));
+    return (data ?? [])
+      .filter((row) => isSuperAdmin || !isProtectedAuditRow(row, snapshot.ids))
+      .map((row) => ({
+        ...row,
+        detail: sanitizeAuditDetailForViewer(row.detail, snapshot, isSuperAdmin),
+      }));
   });
 
 export const listCalendarDays = createServerFn({ method: "GET" })

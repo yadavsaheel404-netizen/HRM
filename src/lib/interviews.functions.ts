@@ -5,6 +5,11 @@ import { notify } from "./daily-queries.server";
 import { canSubmitInterviewFeedback } from "./permissions";
 import { loadProfileNames, nameOf } from "./profile-names.server";
 import {
+  redactActorIdForViewer,
+  redactActorNameForViewer,
+} from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
+import {
   formatInterviewIstSlot,
   INTERVIEW_MODES,
   INTERVIEW_RECOMMENDATIONS,
@@ -123,15 +128,36 @@ export const listInterviews = createServerFn({ method: "GET" })
       if (iv.scheduled_by) userIds.add(iv.scheduled_by);
     }
     for (const fb of feedbackList) userIds.add(fb.interviewer_id);
-    const namesMap = await loadProfileNames(supabase, Array.from(userIds));
+    const [snapshot, namesMap] = await Promise.all([
+      loadProtectedIdentitySnapshot(),
+      loadProfileNames(supabase, Array.from(userIds)),
+    ]);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
 
     const feedbackByInterview = new Map<
       string,
       (typeof feedbackList[number] & { interviewerName: string })[]
     >();
     for (const fb of feedbackList) {
+      const visibleInterviewerId = redactActorIdForViewer(
+        fb.interviewer_id,
+        snapshot.ids,
+        viewerIsSuperAdmin,
+      );
       const arr = feedbackByInterview.get(fb.interview_id) ?? [];
-      arr.push({ ...fb, interviewerName: nameOf(namesMap, fb.interviewer_id) });
+      arr.push({
+        ...fb,
+        interviewer_id: visibleInterviewerId ?? fb.interviewer_id,
+        interviewerName: visibleInterviewerId
+          ? (redactActorNameForViewer(
+            visibleInterviewerId,
+            nameOf(namesMap, visibleInterviewerId),
+            snapshot.ids,
+            viewerIsSuperAdmin,
+            "System",
+          ) ?? "System")
+          : "System",
+      });
       feedbackByInterview.set(fb.interview_id, arr);
     }
 
@@ -159,9 +185,23 @@ export const listInterviews = createServerFn({ method: "GET" })
       const slot = formatInterviewIstSlot(iv.scheduled_start_at, iv.scheduled_end_at);
       const fbs = feedbackByInterview.get(iv.id) ?? [];
       const myFeedback = fbs.find((f) => f.interviewer_id === userId) ?? null;
+      const visibleInterviewerIds = (iv.interviewer_ids ?? []).filter(
+        (id: string) => viewerIsSuperAdmin || !snapshot.ids.has(id),
+      );
 
       return {
         ...iv,
+        scheduled_by: redactActorIdForViewer(
+          iv.scheduled_by,
+          snapshot.ids,
+          viewerIsSuperAdmin,
+        ),
+        lead_interviewer_id: redactActorIdForViewer(
+          iv.lead_interviewer_id,
+          snapshot.ids,
+          viewerIsSuperAdmin,
+        ),
+        interviewer_ids: visibleInterviewerIds,
         istDateLabel: slot.dateLabel,
         istTimeRangeLabel: slot.timeRangeLabel,
         candidateName: cand?.full_name ?? "Candidate",
@@ -175,9 +215,16 @@ export const listInterviews = createServerFn({ method: "GET" })
         hasResume: Boolean(cand?.resume_path),
         officeName: office?.name ?? null,
         officeAddress: office?.address ?? null,
-        interviewers: (iv.interviewer_ids ?? []).map((id) => ({
+        interviewers: visibleInterviewerIds.map((id: string) => ({
           id,
-          name: nameOf(namesMap, id),
+          name:
+            redactActorNameForViewer(
+              id,
+              nameOf(namesMap, id),
+              snapshot.ids,
+              viewerIsSuperAdmin,
+              "System",
+            ) ?? "System",
         })),
         isAssignedToMe: (iv.interviewer_ids ?? []).includes(userId),
         canSubmitFeedback: canSubmitInterviewFeedback(
@@ -336,13 +383,15 @@ export const scheduleInterview = createServerFn({ method: "POST" })
     });
 
     // Notify assigned interviewers in-app
+    const scheduleProtectedIds = await loadProtectedAccountIds(supabase);
+    const scheduleActorId = scheduleProtectedIds.has(userId) ? null : userId;
     await Promise.all(
       data.interviewerIds
         .filter((id) => id !== userId)
         .map((interviewerId) =>
           notify(supabase, {
             userId: interviewerId,
-            actorId: userId,
+            actorId: scheduleActorId,
             type: "interview.assigned",
             title: `Interview assigned: ${candidate.full_name}`,
             body: `${data.roundName} (${candidate.designation ?? "Candidate"}) on ${slot.dateLabel} · ${slot.timeRangeLabel}`,
@@ -483,11 +532,13 @@ export const updateInterviewLifecycle = createServerFn({ method: "POST" })
       const notifyIds = (data.interviewerIds ?? existing.interviewer_ids ?? []).filter(
         (id) => id !== userId,
       );
+      const updateProtectedIds = await loadProtectedAccountIds(supabase);
+      const updateActorId = updateProtectedIds.has(userId) ? null : userId;
       await Promise.all(
         notifyIds.map((interviewerId) =>
           notify(supabase, {
             userId: interviewerId,
-            actorId: userId,
+            actorId: updateActorId,
             type: `interview.${data.action}d`,
             title: `Interview ${data.action}d: ${candidateInfo?.full_name ?? "Candidate"}`,
             body: `${existing.round_name}${data.reason ? ` — ${data.reason}` : ""}`,
@@ -613,13 +664,14 @@ export const submitInterviewFeedback = createServerFn({ method: "POST" })
       const protectedIds = await loadProtectedAccountIds(supabase);
       const hideActorIdentity =
         protectedIds.has(userId) && !protectedIds.has(interview.scheduled_by);
-      const displayActorName = hideActorIdentity ? "System Administrator" : actor.fullName;
       await notify(supabase, {
         userId: interview.scheduled_by,
         actorId: hideActorIdentity ? null : userId,
         type: "interview.feedback_submitted",
         title: `Scorecard submitted (${interview.round_name})`,
-        body: `${displayActorName} rated ${data.rating}/5 (${INTERVIEW_RECOMMENDATION_LABELS[data.recommendation]})`,
+        body: hideActorIdentity
+          ? `A scorecard was submitted: ${data.rating}/5 (${INTERVIEW_RECOMMENDATION_LABELS[data.recommendation]})`
+          : `${actor.fullName} rated ${data.rating}/5 (${INTERVIEW_RECOMMENDATION_LABELS[data.recommendation]})`,
         entityType: "candidate",
         entityId: interview.candidate_id,
         section: "interviews",

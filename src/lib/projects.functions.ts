@@ -4,6 +4,12 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { hasPermission, requirePermission } from "./actor.server";
 import { writeAudit } from "./audit.server";
 import { loadProfileNames } from "./profile-names.server";
+import {
+  isSuperAdminIdentityLabel,
+  redactActorColumns,
+  redactActorIdForViewer,
+} from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 import { todayIso } from "./timezone";
 import {
   canDeleteProject,
@@ -122,7 +128,7 @@ export const listProjects = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     const { loadActor } = await import("./actor.server");
     const actor = await loadActor(context.supabase, context.userId);
-    const [projRes, { data: allocations }, scope, deptMgrRes] = await Promise.all([
+    const [projRes, { data: allocations }, scope, deptMgrRes, snapshot] = await Promise.all([
       selectProjectsSafe(context.supabase),
       context.supabase
         .from("project_allocations")
@@ -131,7 +137,9 @@ export const listProjects = createServerFn({ method: "GET" })
         ? Promise.resolve(null)
         : resolveSupervisorScope(context.supabase, context.userId, actor.roles),
       selectDepartmentManagersSafe(context.supabase),
+      loadProtectedIdentitySnapshot(),
     ]);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
 
     const managedDeptIds = new Set(
       deptMgrRes.rows
@@ -159,7 +167,19 @@ export const listProjects = createServerFn({ method: "GET" })
       );
       const isOperational = project.status !== "completed" && project.status !== "archived";
       return {
-        ...project,
+        ...redactActorColumns(
+          project,
+          [
+            "created_by",
+            "completed_by",
+            "reopened_by",
+            "deleted_by",
+            "project_manager_id",
+            "project_lead_id",
+          ],
+          snapshot.ids,
+          viewerIsSuperAdmin,
+        ),
         work_type: projectTypes.map.get(project.id) ?? null,
         // Completed & archived projects are excluded from active staffing & acknowledgment queues
         allocated_count: isOperational ? nonEndedRows.length : 0,
@@ -233,26 +253,21 @@ export const getProject = createServerFn({ method: "GET" })
       ...(allocations ?? []).flatMap((a) => [a.user_id, a.reporting_lead_id]),
     ]);
 
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
     const direct = new Map((people ?? []).map((p) => [p.id, p]));
     const personOf = (id: string | null | undefined) => {
       if (!id) return null;
-      if (protectedIds.has(id)) {
-        return {
-          id,
-          full_name: "System Administrator",
-          work_email: "",
-          designation: null,
-          employee_code: null,
-          department_name: "Administration",
-          work_type: null,
-          category: null,
-        };
+      if (protectedIds.has(id) && !viewerIsSuperAdmin) {
+        return null;
       }
       const row = direct.get(id);
       const workType = workTypesRes.map.get(id) ?? null;
       const deptName = row?.department_id ? deptMap.get(row.department_id) ?? "Unassigned" : "Unassigned";
 
       if (row?.full_name) {
+        if (!viewerIsSuperAdmin && isSuperAdminIdentityLabel(row.full_name)) {
+          return null;
+        }
         return {
           ...row,
           department_name: deptName,
@@ -261,6 +276,9 @@ export const getProject = createServerFn({ method: "GET" })
       }
       const named = fallback.get(id);
       if (!named) return row ? { ...row, department_name: deptName, work_type: workType } : null;
+      if (!viewerIsSuperAdmin && isSuperAdminIdentityLabel(named.fullName)) {
+        return null;
+      }
       return {
         id,
         full_name: named.fullName,
@@ -285,25 +303,46 @@ export const getProject = createServerFn({ method: "GET" })
       permissions: actor.permissions,
     };
 
+    const visibleProject = redactActorColumns(
+      project,
+      [
+        "created_by",
+        "completed_by",
+        "reopened_by",
+        "deleted_by",
+        "project_manager_id",
+        "project_lead_id",
+      ],
+      protectedIds,
+      viewerIsSuperAdmin,
+    );
+
     return {
-      project: { ...project, work_type: projectTypes.map.get(project.id) ?? null },
+      project: { ...visibleProject, work_type: projectTypes.map.get(project.id) ?? null },
       workTypeSchemaReady: projectTypes.schemaReady,
       canManageLifecycle: canManageProjectLifecycle(permCtx, project, managedDeptIds),
       canDelete: canDeleteProject(permCtx, project, managedDeptIds),
       isWorkable: isProjectWorkable(project),
-      projectLead: personOf(project.project_lead_id),
-      projectManager: personOf(project.project_manager_id),
-      teamLeads: (leads ?? []).map((l) => ({
-        rowId: l.id,
-        ...(personOf(l.lead_id) ?? {
-          id: l.lead_id,
-          full_name: "Unknown",
-          work_email: "",
-          designation: null,
-        }),
-      })),
+      projectLead: personOf(visibleProject.project_lead_id),
+      projectManager: personOf(visibleProject.project_manager_id),
+      teamLeads: (leads ?? [])
+        .filter((l) => viewerIsSuperAdmin || !protectedIds.has(l.lead_id))
+        .map((l) => ({
+          rowId: l.id,
+          ...(personOf(l.lead_id) ?? {
+            id: l.lead_id,
+            full_name: "Unknown",
+            work_email: "",
+            designation: null,
+          }),
+        })),
       allocations: (allocations ?? []).map((a) => ({
         ...a,
+        reporting_lead_id: redactActorIdForViewer(
+          a.reporting_lead_id,
+          protectedIds,
+          viewerIsSuperAdmin,
+        ),
         person: personOf(a.user_id),
         reportingLead: personOf(a.reporting_lead_id),
       })),
@@ -363,9 +402,14 @@ export const createProject = createServerFn({ method: "POST" })
       throw new Error("Forbidden: missing permission to manage projects.");
     }
 
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const callerIsSuperAdmin = actor.roles.includes("super_admin");
     let effectiveManagerId = data.projectManagerId || null;
 
     if (effectiveManagerId) {
+      if (!callerIsSuperAdmin && snapshot.ids.has(effectiveManagerId)) {
+        throw new Error("The selected Project Manager is not eligible.");
+      }
       // Validate that the assigned Project Manager has an authorized managerial/administrative role
       const { data: mgrRoleRows } = await context.supabase
         .from("user_roles")
@@ -385,6 +429,9 @@ export const createProject = createServerFn({ method: "POST" })
 
     // 3. Project Lead eligibility validation
     if (data.projectLeadId) {
+      if (!callerIsSuperAdmin && snapshot.ids.has(data.projectLeadId)) {
+        throw new Error("The selected Project Lead is not eligible for this project.");
+      }
       const { data: leadRoleRows } = await context.supabase
         .from("user_roles")
         .select("role")

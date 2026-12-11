@@ -681,8 +681,8 @@ function OrgPage() {
                     </CardTitle>
                     <CardDescription>
                       {isSuperAdmin
-                        ? "Super Admin authority: toggle role permissions across the 7-tier hierarchy."
-                        : "Read-only view of the active 7-tier role permission matrix. Only Super Admin can modify root permissions."}
+                        ? "Manage role permissions across the 7-tier hierarchy."
+                        : "Read-only view of the active 7-tier role permission matrix."}
                     </CardDescription>
                   </div>
                   <div className="w-full sm:w-64">
@@ -785,7 +785,7 @@ function OrgPage() {
                         IST
                       </span>{" "}
                       · <span className="font-medium text-foreground">{entry.action}</span> ·{" "}
-                      {entry.entity_type} · {entry.actor_email ?? "system"}
+                      {entry.entity_type} · {entry.actor_email ?? "System"}
                     </p>
                   ))}
                 </CardContent>

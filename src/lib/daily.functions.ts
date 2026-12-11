@@ -124,15 +124,29 @@ export const getMyDay = createServerFn({ method: "POST" })
     };
 
     // Effective shift + scheduled breaks + approved half-day leave/WFH schedule for this work date.
+    const { loadActor } = await import("./actor.server");
     const { loadShiftPolicies, shiftSummaryFor } = await import("./shift/shift-policy.server");
     const { evaluateMorningPunctuality } = await import("./attendance/attendance-monitoring");
     const { loadResolvedBreaksForEmployee } = await import("./breaks/break-policy.server");
     const { toScheduledBreakWindows } = await import("./breaks/break-policy");
-    const [{ policies: shiftPolicies }, { scheduledBreaks }, approvedReqsRes] = await Promise.all([
-      loadShiftPolicies(supabase as never),
-      loadResolvedBreaksForEmployee(supabase as never, userId, workDate),
-      loadApprovedRequestsForUserDate(supabase, userId, workDate),
-    ]);
+    const { loadProtectedIdentitySnapshot } = await import("./privacy/super-admin-anonymity.server");
+    const {
+      redactActorColumns,
+      redactActorIdForViewer,
+      redactActorNameForViewer,
+      redactEntrySourceForViewer,
+      scrubSuperAdminText,
+    } = await import("./privacy/super-admin-anonymity");
+    const [actor, protectedSnapshot, { policies: shiftPolicies }, { scheduledBreaks }, approvedReqsRes] =
+      await Promise.all([
+        loadActor(supabase, userId),
+        loadProtectedIdentitySnapshot(),
+        loadShiftPolicies(supabase as never),
+        loadResolvedBreaksForEmployee(supabase as never, userId, workDate),
+        loadApprovedRequestsForUserDate(supabase, userId, workDate),
+      ]);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const protectedIds = protectedSnapshot.ids;
     const shift = shiftSummaryFor(shiftPolicies, workDate, userId);
     const dailySchedule = resolveEffectiveDailySchedule(
       shift,
@@ -240,28 +254,80 @@ export const getMyDay = createServerFn({ method: "POST" })
     });
 
     const rawEntrySource = (day as { entry_source?: string | null } | null)?.entry_source ?? null;
-    const entrySource =
+    const baseEntrySource =
       rawEntrySource ??
       (day?.work_mode === "wfo" && day?.location_status === "verified"
         ? "geofence_verified"
         : day?.work_mode === "wfh"
           ? "wfh_authorized"
           : "geofence_verified");
-    const isManualOverride = isManualOverrideSource(entrySource);
-    const manualCorrectionMeta = day
+    const redactedSource = redactEntrySourceForViewer(
+      baseEntrySource,
+      viewerIsSuperAdmin,
+      formatEntrySourceLabel,
+    );
+    const entrySource = redactedSource.entrySource;
+    const isManualOverride = isManualOverrideSource(baseEntrySource);
+    const rawCorrectionSummary = (day as { manual_correction_reason?: string | null }).manual_correction_reason;
+    const safeCorrectionSummary = isManualOverride
+      ? ((!viewerIsSuperAdmin
+          ? scrubSuperAdminText(rawCorrectionSummary, protectedSnapshot.tokens)
+          : rawCorrectionSummary) || "Attendance updated")
+      : null;
+
+    const safeDay = day
       ? {
-          entrySource,
-          entrySourceLabel: formatEntrySourceLabel(entrySource),
-          isManualOverride,
-          manualCorrectedAt: (day as { manual_corrected_at?: string | null }).manual_corrected_at ?? null,
-          manualCorrectionCount: Number((day as { manual_correction_count?: number | null }).manual_correction_count ?? 0),
-          // Public non-sensitive reason shown cleanly; administrative evidence stays private to HR/Admin
-          manualCorrectionSummary: isManualOverride
-            ? ((day as { manual_correction_reason?: string | null }).manual_correction_reason ??
-                "Verified attendance updated by authorized HR/Admin")
-            : null,
+          ...day,
+          entry_source: entrySource,
+          manual_corrected_by: redactActorIdForViewer(
+            (day as { manual_corrected_by?: string | null }).manual_corrected_by,
+            protectedIds,
+            viewerIsSuperAdmin,
+          ),
+          exception_note: !viewerIsSuperAdmin
+            ? scrubSuperAdminText((day as { exception_note?: string | null }).exception_note, protectedSnapshot.tokens)
+            : ((day as { exception_note?: string | null }).exception_note ?? null),
         }
       : null;
+
+    const manualCorrectionMeta = safeDay
+      ? {
+          entrySource,
+          entrySourceLabel: redactedSource.entrySourceLabel,
+          isManualOverride,
+          manualCorrectedAt: (safeDay as { manual_corrected_at?: string | null }).manual_corrected_at ?? null,
+          manualCorrectionCount: Number((safeDay as { manual_correction_count?: number | null }).manual_correction_count ?? 0),
+          // Public non-sensitive reason shown cleanly; administrative evidence stays private to HR/Admin
+          manualCorrectionSummary: safeCorrectionSummary,
+        }
+      : null;
+
+    const safeEntries = (entries ?? []).map((e: any) =>
+      redactActorColumns(e, ["reviewer_id"], protectedIds, viewerIsSuperAdmin),
+    );
+    const safeEod = eod
+      ? (redactActorColumns(
+          eod as Record<string, unknown>,
+          ["reviewed_by"],
+          protectedIds,
+          viewerIsSuperAdmin,
+        ) as typeof eod)
+      : null;
+    const safeBreakRequests = (breakRequests ?? []).map((br: any) =>
+      redactActorColumns(br, ["decided_by"], protectedIds, viewerIsSuperAdmin),
+    );
+    const safeAllocations = (allocations ?? []).map((a: any) => {
+      const cleaned = redactActorColumns(a, ["reporting_lead_id"], protectedIds, viewerIsSuperAdmin);
+      if (cleaned.projects && typeof cleaned.projects === "object") {
+        cleaned.projects = redactActorColumns(
+          cleaned.projects as Record<string, unknown>,
+          ["project_lead_id"],
+          protectedIds,
+          viewerIsSuperAdmin,
+        );
+      }
+      return cleaned;
+    });
 
     return {
       shift,
@@ -270,32 +336,43 @@ export const getMyDay = createServerFn({ method: "POST" })
       manualCorrectionMeta,
       arrival,
       workDate,
-      day,
+      day: safeDay,
       status,
       metrics,
-      entries: entries ?? [],
+      entries: safeEntries,
       breaks: breaks ?? [],
       blockers: await (async () => {
-        // Lead names via profile_names(): an employee cannot read their lead's
-        // profile row directly, which would blank the "notified" name.
         const { loadProfileNames, nameOf } = await import("./profile-names.server");
-        const leadNames = await loadProfileNames(
-          supabase,
-          (blockers ?? []).map((b: any) => b.notified_lead_id),
-        );
-        return (blockers ?? []).map((b: any) => ({
-          ...b,
-          profiles: b.notified_lead_id
-            ? { full_name: nameOf(leadNames, b.notified_lead_id) }
-            : null,
-        }));
+        const visibleLeadIds = (blockers ?? [])
+          .map((b: any) => b.notified_lead_id)
+          .filter((id: string | null) => Boolean(id) && (viewerIsSuperAdmin || !protectedIds.has(id!)));
+        const leadNames = await loadProfileNames(supabase, visibleLeadIds);
+        return (blockers ?? []).map((b: any) => {
+          const cleaned = redactActorColumns(
+            b,
+            ["notified_lead_id", "resolved_by"],
+            protectedIds,
+            viewerIsSuperAdmin,
+          );
+          const safeLeadName = redactActorNameForViewer(
+            b.notified_lead_id,
+            b.notified_lead_id ? nameOf(leadNames, b.notified_lead_id) : null,
+            protectedIds,
+            viewerIsSuperAdmin,
+            null,
+          );
+          return {
+            ...cleaned,
+            profiles: safeLeadName ? { full_name: safeLeadName } : null,
+          };
+        });
       })(),
 
-      eod,
-      allocations,
+      eod: safeEod,
+      allocations: safeAllocations,
       achievement: hourlyLogging.eodMode === "annotation" ? achievement : null,
       hourlyLogging,
-      breakRequests,
+      breakRequests: safeBreakRequests,
       scheduledBreaks,
     };
   });
@@ -871,8 +948,10 @@ export const saveTaskEntry = createServerFn({ method: "POST" })
 
     if (row.status === "submitted") {
       try {
+        const { loadProtectedAccountIds } = await import("./work-type.server");
+        const protectedIds = await loadProtectedAccountIds(supabase);
         const { leadId } = await resolveWorkLead(supabase, userId, allocation.id, allocation.project_id);
-        if (leadId && leadId !== userId) {
+        if (leadId && leadId !== userId && (!protectedIds.has(userId) || protectedIds.has(leadId))) {
           const { data: me } = await supabase
             .from("profiles")
             .select("full_name")
@@ -938,13 +1017,15 @@ export const submitTaskEntry = createServerFn({ method: "POST" })
     });
 
     try {
+      const { loadProtectedAccountIds } = await import("./work-type.server");
+      const protectedIds = await loadProtectedAccountIds(context.supabase);
       const { leadId } = await resolveWorkLead(
         context.supabase,
         context.userId,
         existingEntry.allocation_id,
         existingEntry.project_id,
       );
-      if (leadId && leadId !== context.userId) {
+      if (leadId && leadId !== context.userId && (!protectedIds.has(context.userId) || protectedIds.has(leadId))) {
         const { data: me } = await context.supabase
           .from("profiles")
           .select("full_name")
@@ -1078,24 +1159,28 @@ export const raiseBlocker = createServerFn({ method: "POST" })
 
     let notified = false;
     if (leadId) {
-      const { data: me } = await supabase
-        .from("profiles")
-        .select("full_name")
-        .eq("id", userId)
-        .maybeSingle();
-      notified = await notify(supabase, {
-        userId: leadId,
-        actorId: userId,
-        type: "blocker.raised",
-        title: `${me?.full_name ?? "A team member"} raised a ${data.category.replace("_", " ")} blocker`,
-        body: data.description.trim(),
-        entityType: "blocker",
-        entityId: row.id,
-        section: "blockers",
-        actionLabel: "Review Blocker",
-        actionUrl: `/team?employeeId=${userId}&blockerId=${row.id}&section=blockers`,
-        metadata: { employeeId: userId },
-      });
+      const { loadProtectedAccountIds } = await import("./work-type.server");
+      const protectedIds = await loadProtectedAccountIds(supabase);
+      if (!protectedIds.has(userId) || protectedIds.has(leadId)) {
+        const { data: me } = await supabase
+          .from("profiles")
+          .select("full_name")
+          .eq("id", userId)
+          .maybeSingle();
+        notified = await notify(supabase, {
+          userId: leadId,
+          actorId: userId,
+          type: "blocker.raised",
+          title: `${me?.full_name ?? "A team member"} raised a ${data.category.replace("_", " ")} blocker`,
+          body: data.description.trim(),
+          entityType: "blocker",
+          entityId: row.id,
+          section: "blockers",
+          actionLabel: "Review Blocker",
+          actionUrl: `/team?employeeId=${userId}&blockerId=${row.id}&section=blockers`,
+          metadata: { employeeId: userId },
+        });
+      }
     }
 
     await writeAudit(supabase, {
@@ -1186,23 +1271,48 @@ export const listTeamBlockers = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "blockers:manage:team");
-    const { data: rows, error } = await supabase
-      .from("blockers")
-      .select("*, projects(code, name), attendance_days(work_date)")
-      .neq("user_id", userId)
-      .order("started_at", { ascending: false })
-      .limit(100);
+    const [{ loadActor }, { loadProtectedAccountIds }, { excludeProtectedAccounts }, { data: rawRows, error }] =
+      await Promise.all([
+        import("./actor.server"),
+        import("./work-type.server"),
+        import("./work-type"),
+        supabase
+          .from("blockers")
+          .select("*, projects(code, name), attendance_days(work_date)")
+          .neq("user_id", userId)
+          .order("started_at", { ascending: false })
+          .limit(100),
+      ]);
     if (error) throw error;
 
+    const [actor, protectedIds] = await Promise.all([
+      loadActor(supabase, userId),
+      loadProtectedAccountIds(supabase),
+    ]);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const rows = excludeProtectedAccounts(rawRows ?? [], protectedIds);
+
     const { loadProfileNames, nameOf } = await import("./profile-names.server");
+    const { redactActorColumns, redactActorNameForViewer } = await import("./privacy/super-admin-anonymity");
     const names = await loadProfileNames(
       supabase,
-      (rows ?? []).flatMap((b) => [b.user_id, b.notified_lead_id]),
+      rows.flatMap((b) => [
+        b.user_id,
+        viewerIsSuperAdmin || (b.notified_lead_id && !protectedIds.has(b.notified_lead_id))
+          ? b.notified_lead_id
+          : null,
+      ]),
     );
-    return (rows ?? []).map((b) => ({
-      ...b,
+    return rows.map((b) => ({
+      ...redactActorColumns(b, ["notified_lead_id"], protectedIds, viewerIsSuperAdmin),
       authorName: nameOf(names, b.user_id),
-      leadName: b.notified_lead_id ? nameOf(names, b.notified_lead_id) : null,
+      leadName: redactActorNameForViewer(
+        b.notified_lead_id,
+        b.notified_lead_id ? nameOf(names, b.notified_lead_id) : null,
+        protectedIds,
+        viewerIsSuperAdmin,
+        null,
+      ),
     }));
   });
 
@@ -1333,13 +1443,15 @@ export const saveEodReport = createServerFn({ method: "POST" })
     const status = await loadStatus(supabase, day.id);
 
     if (data.submit) {
+      const { loadProtectedAccountIds } = await import("./work-type.server");
+      const protectedIds = await loadProtectedAccountIds(supabase);
       const { leadId } = await resolveWorkLead(
         supabase,
         userId,
         primary?.id ?? null,
         primary?.project_id ?? null,
       );
-      if (leadId) {
+      if (leadId && (!protectedIds.has(userId) || protectedIds.has(leadId))) {
         const { data: me } = await supabase
           .from("profiles")
           .select("full_name")
@@ -1383,23 +1495,35 @@ export const listTeamEntries = createServerFn({ method: "POST" })
     const { supabase, userId } = context;
     await requirePermission(supabase, userId, "tasks:read:team");
     const workDate = data.date ?? todayIso();
-    const { data: rows, error } = await supabase
-      .from("task_entries")
-      .select(
-        `${ENTRY_SELECT}, user_id, projects(code, name, task_unit), attendance_days!inner(work_date)`,
-      )
-      .eq("attendance_days.work_date", workDate)
-      .neq("user_id", userId)
-      .order("started_at");
+    const [{ loadActor }, { loadProtectedAccountIds }, { excludeProtectedAccounts }, { data: rawRows, error }] =
+      await Promise.all([
+        import("./actor.server"),
+        import("./work-type.server"),
+        import("./work-type"),
+        supabase
+          .from("task_entries")
+          .select(
+            `${ENTRY_SELECT}, user_id, projects(code, name, task_unit), attendance_days!inner(work_date)`,
+          )
+          .eq("attendance_days.work_date", workDate)
+          .neq("user_id", userId)
+          .order("started_at"),
+      ]);
     if (error) throw error;
-    // profile_names() instead of an embedded profiles join: the reviewer may not
-    // hold direct read access to the author's profile row, which would blank the name.
+    const [actor, protectedIds] = await Promise.all([
+      loadActor(supabase, userId),
+      loadProtectedAccountIds(supabase),
+    ]);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
+    const rows = excludeProtectedAccounts(rawRows ?? [], protectedIds);
+
     const { loadProfileNames, nameOf } = await import("./profile-names.server");
-    const names = await loadProfileNames(supabase, (rows ?? []).map((r) => r.user_id));
+    const { redactActorColumns } = await import("./privacy/super-admin-anonymity");
+    const names = await loadProfileNames(supabase, rows.map((r) => r.user_id));
     return {
       workDate,
-      entries: (rows ?? []).map((r) => ({
-        ...r,
+      entries: rows.map((r) => ({
+        ...redactActorColumns(r, ["reviewer_id"], protectedIds, viewerIsSuperAdmin),
         profiles: { full_name: nameOf(names, r.user_id) },
       })),
     };
@@ -1484,10 +1608,11 @@ export const listMyNotifications = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { loadActor } = await import("./actor.server");
-    const { loadProtectedAccountIds } = await import("./work-type.server");
-    const [actor, protectedIds, { data, error }] = await Promise.all([
+    const { loadProtectedIdentitySnapshot } = await import("./privacy/super-admin-anonymity.server");
+    const { sanitizeNotificationForViewer } = await import("./privacy/super-admin-anonymity");
+    const [actor, snapshot, { data, error }] = await Promise.all([
       loadActor(context.supabase, context.userId),
-      loadProtectedAccountIds(context.supabase),
+      loadProtectedIdentitySnapshot(),
       context.supabase
         .from("notifications")
         .select("*")
@@ -1497,24 +1622,9 @@ export const listMyNotifications = createServerFn({ method: "GET" })
     ]);
     if (error) throw error;
     const isSuperAdmin = actor.roles.includes("super_admin");
-    return (data ?? []).map((row: any) => {
-      const meta = (row.metadata ?? {}) as Record<string, unknown>;
-      const empId = typeof meta["employeeId"] === "string" ? meta["employeeId"] : null;
-      const isProtected =
-        !isSuperAdmin &&
-        ((row.actor_id && protectedIds.has(row.actor_id)) ||
-          (empId && protectedIds.has(empId)) ||
-          (row.entity_type === "profile" && row.entity_id && protectedIds.has(row.entity_id)));
-      if (!isProtected) return row;
-      return {
-        ...row,
-        actor_id: null,
-        title: protectedIds.has(row.actor_id ?? "") ? "System notification" : row.title,
-        body: null,
-        action_url: null,
-        metadata: { ...meta, employeeId: null, protectedSubject: true },
-      };
-    });
+    return (data ?? [])
+      .map((row: any) => sanitizeNotificationForViewer(row, snapshot, isSuperAdmin))
+      .filter((row: any): row is NonNullable<typeof row> => row !== null);
   });
 
 export const markNotificationRead = createServerFn({ method: "POST" })
@@ -1553,14 +1663,15 @@ export const resolveNotificationDestinationServer = createServerFn({ method: "PO
   })
   .handler(async ({ data, context }) => {
     const { loadActor } = await import("./actor.server");
-    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const { loadProtectedIdentitySnapshot } = await import("./privacy/super-admin-anonymity.server");
+    const { sanitizeNotificationForViewer } = await import("./privacy/super-admin-anonymity");
     const { resolveNotificationLink, UNAVAILABLE_TARGET_MESSAGE } = await import(
       "./notifications/navigation"
     );
 
-    const [actor, protectedIds, { data: row, error }] = await Promise.all([
+    const [actor, snapshot, { data: row, error }] = await Promise.all([
       loadActor(context.supabase, context.userId),
-      loadProtectedAccountIds(context.supabase),
+      loadProtectedIdentitySnapshot(),
       context.supabase
         .from("notifications")
         .select("*")
@@ -1568,9 +1679,12 @@ export const resolveNotificationDestinationServer = createServerFn({ method: "PO
         .eq("user_id", context.userId)
         .maybeSingle(),
     ]);
+    const protectedIds = snapshot.ids;
+    const isSuperAdmin = actor.roles.includes("super_admin");
 
     if (error) throw error;
-    if (!row) {
+    const safeRow = row ? sanitizeNotificationForViewer(row as any, snapshot, isSuperAdmin) : null;
+    if (!safeRow) {
       return {
         ok: false as const,
         unavailable: true,
@@ -1582,17 +1696,17 @@ export const resolveNotificationDestinationServer = createServerFn({ method: "PO
       };
     }
 
-    let markedRead = Boolean(row.read_at);
-    if (data.markRead && !row.read_at) {
+    let markedRead = Boolean(safeRow.read_at);
+    if (data.markRead && !safeRow.read_at) {
       const { error: readErr } = await context.supabase
         .from("notifications")
         .update({ read_at: new Date().toISOString() })
-        .eq("id", row.id)
+        .eq("id", safeRow.id)
         .eq("user_id", context.userId);
       if (!readErr) markedRead = true;
     }
 
-    const resolved = resolveNotificationLink(row as any, actor, { protectedIds });
+    const resolved = resolveNotificationLink(safeRow as any, actor, { protectedIds });
     if (resolved.unavailable) {
       return {
         ok: true as const,
@@ -1606,7 +1720,7 @@ export const resolveNotificationDestinationServer = createServerFn({ method: "PO
     }
 
     // Live existence + RLS visibility verification for structured UUID entities
-    const entityId = row.entity_id ?? null;
+    const entityId = safeRow.entity_id ?? null;
     const isUuid =
       typeof entityId === "string" &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(entityId);

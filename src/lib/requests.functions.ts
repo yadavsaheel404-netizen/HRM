@@ -75,7 +75,6 @@ async function loadPrimaryRoleLabels(
   }
   for (const [uid, roles] of grouped.entries()) {
     if (!viewerIsSuperAdmin && roles.includes("super_admin")) {
-      map.set(uid, "System Administrator");
       continue;
     }
     const primary = resolvePrimaryRole(roles);
@@ -186,21 +185,30 @@ export const previewRequestRouting = createServerFn({ method: "POST" })
       supabase.from("user_roles").select("role").eq("user_id", userId),
       resolveShiftWindowsForEmployeeDate(supabase, userId, targetDate),
     ]);
-    const leadId = await resolveRequestLead(supabase, userId, profile?.reporting_lead_id ?? null);
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const [leadId, protectedIds] = await Promise.all([
+      resolveRequestLead(supabase, userId, profile?.reporting_lead_id ?? null),
+      loadProtectedAccountIds(supabase),
+    ]);
+    const viewerIsSuperAdmin = (roleRows ?? []).some((r) => r.role === "super_admin");
     const route = routeRequest({
       submitterRoles: (roleRows ?? []).map((r) => r.role as AppRole),
       reportingLeadId: leadId,
     });
-    const [names, roleLabels] = leadId
-      ? await Promise.all([loadProfileNames(supabase, [leadId]), loadPrimaryRoleLabels([leadId])])
+    const leadVisible = leadId && (viewerIsSuperAdmin || !protectedIds.has(leadId));
+    const [names, roleLabels] = leadVisible
+      ? await Promise.all([
+          loadProfileNames(supabase, [leadId]),
+          loadPrimaryRoleLabels([leadId], viewerIsSuperAdmin),
+        ])
       : [null, new Map<string, string>()];
     return {
       blocked: route.blocked,
       blockedReason: route.blockedReason ?? null,
       reason: route.reason,
       tiers: route.tiers,
-      leadName: leadId && names ? (names.get(leadId)?.fullName ?? null) : null,
-      leadRoleLabel: leadId ? (roleLabels.get(leadId) ?? null) : null,
+      leadName: leadVisible && names ? (names.get(leadId!)?.fullName ?? null) : null,
+      leadRoleLabel: leadVisible ? (roleLabels.get(leadId!) ?? null) : null,
       targetDate,
       halfDayWindows: shiftCtx.windows,
     };
@@ -395,8 +403,15 @@ export const submitRequest = createServerFn({ method: "POST" })
     const dateRangeSummary =
       data.startDate === effectiveEndDate ? data.startDate : `${data.startDate} → ${effectiveEndDate}`;
 
+    const { loadProtectedAccountIds } = await import("./work-type.server");
+    const submitterProtectedIds = await loadProtectedAccountIds(supabase);
+    const submitterIsProtected = submitterProtectedIds.has(userId);
+
     if (route.tiers.includes("lead") && route.leadApproverId) {
-      if (route.leadApproverId !== userId) {
+      if (
+        route.leadApproverId !== userId &&
+        (!submitterIsProtected || submitterProtectedIds.has(route.leadApproverId))
+      ) {
         const ok = await notify(supabase, {
           userId: route.leadApproverId,
           actorId: userId,
@@ -426,6 +441,7 @@ export const submitRequest = createServerFn({ method: "POST" })
       const recipients = new Set((hrRows ?? []).map((r) => r.user_id));
       recipients.delete(userId);
       for (const recipient of recipients) {
+        if (submitterIsProtected && !submitterProtectedIds.has(recipient)) continue;
         const ok = await notify(supabase, {
           userId: recipient,
           actorId: userId,
@@ -471,16 +487,25 @@ async function loadRequestBundle(
   supabase: SupabaseClient<Database>,
   requestIds: string[],
   viewerIsSuperAdmin = false,
+  protectedIdsArg?: ReadonlySet<string>,
 ) {
   if (requestIds.length === 0) return {};
-  const { data } = await supabase
-    .from("request_approvals")
-    .select(APPROVAL_SELECT)
-    .in("request_id", requestIds);
+  const { loadProtectedAccountIds } = await import("./work-type.server");
+  const [{ data }, protectedIds] = await Promise.all([
+    supabase.from("request_approvals").select(APPROVAL_SELECT).in("request_id", requestIds),
+    protectedIdsArg ? Promise.resolve(protectedIdsArg) : loadProtectedAccountIds(supabase),
+  ]);
+  const { redactActorIdForViewer, redactActorNameForViewer } = await import(
+    "./privacy/super-admin-anonymity"
+  );
 
-  // Names come from profile_names() so an approver's name never renders blank
-  // just because the viewer lacks direct access to that profile row.
-  const personIds = (data ?? []).flatMap((row) => [row.approver_id, row.decided_by]);
+  // Names come from profile_names() for non-protected approvers.
+  const personIds = (data ?? [])
+    .flatMap((row) => [row.approver_id, row.decided_by])
+    .filter(
+      (id): id is string =>
+        typeof id === "string" && Boolean(id) && (viewerIsSuperAdmin || !protectedIds.has(id)),
+    );
   const [names, roleLabels] = await Promise.all([
     loadProfileNames(supabase, personIds),
     loadPrimaryRoleLabels(personIds, viewerIsSuperAdmin),
@@ -494,18 +519,37 @@ async function loadRequestBundle(
     })[]
   > = {};
   for (const row of data ?? []) {
+    const safeApproverId = redactActorIdForViewer(row.approver_id, protectedIds, viewerIsSuperAdmin);
+    const safeDeciderId = redactActorIdForViewer(row.decided_by, protectedIds, viewerIsSuperAdmin);
+    const approverName = redactActorNameForViewer(
+      row.approver_id,
+      safeApproverId ? nameOf(names, safeApproverId) : null,
+      protectedIds,
+      viewerIsSuperAdmin,
+      null,
+    );
+    const deciderName = redactActorNameForViewer(
+      row.decided_by,
+      safeDeciderId ? nameOf(names, safeDeciderId) : null,
+      protectedIds,
+      viewerIsSuperAdmin,
+      null,
+    );
+
     (grouped[row.request_id] ??= []).push({
       ...row,
-      approver: row.approver_id
+      approver_id: safeApproverId,
+      decided_by: safeDeciderId,
+      approver: approverName
         ? {
-            full_name: nameOf(names, row.approver_id),
-            role_label: roleLabels.get(row.approver_id) ?? null,
+            full_name: approverName,
+            role_label: safeApproverId ? (roleLabels.get(safeApproverId) ?? null) : null,
           }
         : null,
-      decider: row.decided_by
+      decider: deciderName
         ? {
-            full_name: nameOf(names, row.decided_by),
-            role_label: roleLabels.get(row.decided_by) ?? null,
+            full_name: deciderName,
+            role_label: safeDeciderId ? (roleLabels.get(safeDeciderId) ?? null) : null,
           }
         : null,
     });
@@ -623,12 +667,10 @@ async function enrichRequestsWithWithdrawalState(args: {
   }>;
 
   const resolveActorName = (uid: string | null) =>
-    uid
-      ? protectedIds.has(uid) && !viewerIsSuperAdmin
-        ? "System Administrator"
-        : actorNames
-          ? nameOf(actorNames, uid)
-          : null
+    uid && (viewerIsSuperAdmin || !protectedIds.has(uid))
+      ? actorNames
+        ? nameOf(actorNames, uid)
+        : null
       : null;
 
   return new Map(
@@ -721,8 +763,20 @@ export const listMyRequests = createServerFn({ method: "GET" })
         protectedIds,
       }),
     ]);
+    const { redactActorIdForViewer } = await import("./privacy/super-admin-anonymity");
     return requests.map((r) => ({
       ...r,
+      withdrawn_by: redactActorIdForViewer(r.withdrawn_by, protectedIds, viewerIsSuperAdmin),
+      withdrawal_requested_by: redactActorIdForViewer(
+        r.withdrawal_requested_by,
+        protectedIds,
+        viewerIsSuperAdmin,
+      ),
+      withdrawal_reviewed_by: redactActorIdForViewer(
+        r.withdrawal_reviewed_by,
+        protectedIds,
+        viewerIsSuperAdmin,
+      ),
       approvals: approvals[r.id] ?? [],
       ...(withdrawalMeta.get(r.id) ?? {
         withdrawnByName: null,
@@ -799,6 +853,9 @@ export const listRequestQueue = createServerFn({ method: "GET" })
       }),
     ]);
 
+    const viewerIsSuperAdmin = myRoles.includes("super_admin");
+    const { redactActorIdForViewer } = await import("./privacy/super-admin-anonymity");
+
     return {
       canLead,
       canHr,
@@ -845,6 +902,17 @@ export const listRequestQueue = createServerFn({ method: "GET" })
 
         return {
           ...r,
+          withdrawn_by: redactActorIdForViewer(r.withdrawn_by, protectedIds, viewerIsSuperAdmin),
+          withdrawal_requested_by: redactActorIdForViewer(
+            r.withdrawal_requested_by,
+            protectedIds,
+            viewerIsSuperAdmin,
+          ),
+          withdrawal_reviewed_by: redactActorIdForViewer(
+            r.withdrawal_reviewed_by,
+            protectedIds,
+            viewerIsSuperAdmin,
+          ),
           profiles: {
             full_name: nameOf(names, r.user_id),
             designation: names.get(r.user_id)?.designation ?? null,
@@ -1117,17 +1185,18 @@ export const decideRequest = createServerFn({ method: "POST" })
 
     const { loadProtectedAccountIds } = await import("./work-type.server");
     const protectedIds = await loadProtectedAccountIds(supabase);
-    const approverDisplayName = protectedIds.has(userId)
-      ? "System Administrator"
-      : (me?.full_name ?? "An approver");
+    const actorIsProtected = protectedIds.has(userId);
+    const recipientIsProtected = protectedIds.has(request.user_id);
 
     const notified = await notify(supabase, {
       userId: request.user_id,
-      actorId: userId,
+      actorId: actorIsProtected && !recipientIsProtected ? null : userId,
       type: `request.${data.tier}.${data.decision}`,
       title:
         overall === "pending"
-          ? `${approverDisplayName} ${data.decision} your ${durLabel} request (${stageLabel} stage)`
+          ? actorIsProtected && !recipientIsProtected
+            ? `Your ${durLabel} request was ${data.decision} (${stageLabel} stage)`
+            : `${me?.full_name ?? "An approver"} ${data.decision} your ${durLabel} request (${stageLabel} stage)`
           : `Your ${durLabel} request was ${overall}`,
       body: data.note?.trim() || null,
       entityType: "request",
@@ -1148,7 +1217,12 @@ export const decideRequest = createServerFn({ method: "POST" })
     const hrStageStillPending = (all ?? []).some(
       (a) => a.tier === "hr" && a.decision === "pending",
     );
-    if (data.tier === "lead" && data.decision === "approved" && hrStageStillPending) {
+    if (
+      data.tier === "lead" &&
+      data.decision === "approved" &&
+      hrStageStillPending &&
+      !recipientIsProtected
+    ) {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const [{ data: hrRows }, { data: requesterProfile }] = await Promise.all([
         supabaseAdmin
@@ -1168,7 +1242,7 @@ export const decideRequest = createServerFn({ method: "POST" })
       for (const hrRecipient of hrRecipients) {
         await notify(supabase, {
           userId: hrRecipient,
-          actorId: userId,
+          actorId: actorIsProtected && !protectedIds.has(hrRecipient) ? null : userId,
           type: "request.hr_stage_ready",
           title:
             hrRecipient === userId
@@ -1498,12 +1572,12 @@ export const requestApprovedWithdrawal = createServerFn({ method: "POST" })
     for (const a of reqApprovals ?? []) {
       if (a.approver_id && a.approver_id !== userId) recipients.add(a.approver_id);
     }
-    const empName = protectedIds.has(userId)
-      ? "System Administrator"
-      : (requesterProfile?.full_name ?? "An employee");
+    const requesterIsProtected = protectedIds.has(updated.user_id) || protectedIds.has(userId);
+    const empName = requesterProfile?.full_name ?? "An employee";
 
     let notified = 0;
     for (const recipient of recipients) {
+      if (requesterIsProtected && !protectedIds.has(recipient)) continue;
       const ok = await notify(supabase, {
         userId: recipient,
         actorId: userId,
@@ -1637,11 +1711,8 @@ export const reviewWithdrawalRequest = createServerFn({ method: "POST" })
       },
     });
 
-    const actorLabel = actor.roles.includes("super_admin")
-      ? "System Administrator"
-      : actor.roles.includes("hr")
-        ? "HR"
-        : "Admin";
+    const reviewerIsProtected = actor.roles.includes("super_admin") || protectedIds.has(userId);
+    const actorLabel = actor.roles.includes("hr") ? "HR" : "Admin";
     const durLabel = formatRequestDurationLabel(
       updated.request_type,
       updated.duration_type,
@@ -1654,12 +1725,14 @@ export const reviewWithdrawalRequest = createServerFn({ method: "POST" })
 
     const notified = await notify(supabase, {
       userId: updated.user_id,
-      actorId: userId,
+      actorId: reviewerIsProtected && !protectedIds.has(updated.user_id) ? null : userId,
       type: `request.withdrawal_${data.decision}`,
       title:
-        data.decision === "approved"
-          ? `Your ${durLabel} withdrawal request (${dateRangeSummary}) was approved by ${actorLabel}`
-          : `Your ${durLabel} withdrawal request (${dateRangeSummary}) was rejected by ${actorLabel}`,
+        reviewerIsProtected && !protectedIds.has(updated.user_id)
+          ? `Your ${durLabel} withdrawal request (${dateRangeSummary}) was ${data.decision}`
+          : data.decision === "approved"
+            ? `Your ${durLabel} withdrawal request (${dateRangeSummary}) was approved by ${actorLabel}`
+            : `Your ${durLabel} withdrawal request (${dateRangeSummary}) was rejected by ${actorLabel}`,
       body: validation.trimmedReason || updated.withdrawal_reason || null,
       entityType: "request",
       entityId: updated.id,
@@ -1760,11 +1833,8 @@ export const withdrawApprovedRequest = createServerFn({ method: "POST" })
       },
     });
 
-    const actorLabel = actor.roles.includes("super_admin")
-      ? "System Administrator"
-      : actor.roles.includes("hr")
-        ? "HR"
-        : "Admin";
+    const actorIsProtected = actor.roles.includes("super_admin") || protectedIds.has(userId);
+    const actorLabel = actor.roles.includes("hr") ? "HR" : "Admin";
     const durLabel = formatRequestDurationLabel(
       updated.request_type,
       updated.duration_type,
@@ -1777,9 +1847,12 @@ export const withdrawApprovedRequest = createServerFn({ method: "POST" })
 
     const notified = await notify(supabase, {
       userId: updated.user_id,
-      actorId: userId,
+      actorId: actorIsProtected && !protectedIds.has(updated.user_id) ? null : userId,
       type: "request.approved_withdrawn",
-      title: `Your approved ${durLabel} request (${dateRangeSummary}) was withdrawn by ${actorLabel}`,
+      title:
+        actorIsProtected && !protectedIds.has(updated.user_id)
+          ? `Your approved ${durLabel} request (${dateRangeSummary}) was withdrawn`
+          : `Your approved ${durLabel} request (${dateRangeSummary}) was withdrawn by ${actorLabel}`,
       body: validation.trimmedReason,
       entityType: "request",
       entityId: updated.id,

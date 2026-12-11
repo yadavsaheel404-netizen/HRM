@@ -38,40 +38,43 @@ export const listOfficeLocations = createServerFn({ method: "POST" })
       throw extRes.error;
     }
 
+    const actor = await loadActor(context.supabase, context.userId);
+    const viewerIsSuperAdmin = actor.roles.includes("super_admin");
     const modifierIds = [
       ...new Set(rows.map((r) => r["last_modified_by"]).filter((x): x is string => Boolean(x))),
     ];
-    let modifierNames = new Map<string, string>();
-    if (modifierIds.length > 0) {
-      const [{ loadProfileNames, nameOf }, protectedIds] = await Promise.all([
-        import("./profile-names.server"),
-        loadProtectedAccountIds(context.supabase),
-      ]);
-      const names = await loadProfileNames(context.supabase, modifierIds);
-      for (const uid of modifierIds) {
-        modifierNames.set(
-          uid,
-          protectedIds.has(uid) ? "System Administrator" : nameOf(names, uid),
-        );
+    const protectedIds = await loadProtectedAccountIds(context.supabase);
+    const visibleModifierIds = viewerIsSuperAdmin
+      ? modifierIds
+      : modifierIds.filter((uid) => !protectedIds.has(uid));
+
+    let modifierNames = new Map<string, string | null>();
+    if (visibleModifierIds.length > 0) {
+      const { loadProfileNames, nameOf } = await import("./profile-names.server");
+      const names = await loadProfileNames(context.supabase, visibleModifierIds);
+      for (const uid of visibleModifierIds) {
+        modifierNames.set(uid, nameOf(names, uid) || null);
       }
     }
 
     return {
-      offices: rows.map((r) => ({
-        id: String(r["id"]),
-        name: String(r["name"]),
-        address: (r["address"] as string | null) ?? null,
-        latitude: Number(r["latitude"]),
-        longitude: Number(r["longitude"]),
-        radius_meters: Number(r["radius_meters"]),
-        is_active: Boolean(r["is_active"]),
-        effective_date: (r["effective_date"] as string | null) ?? null,
-        change_reason: (r["change_reason"] as string | null) ?? null,
-        updated_at: (r["updated_at"] as string | null) ?? null,
-        last_modified_by_name: r["last_modified_by"]
-          ? (modifierNames.get(String(r["last_modified_by"])) ?? null)
-          : null,
-      })),
+      offices: rows.map((r) => {
+        const rawModId = r["last_modified_by"] ? String(r["last_modified_by"]) : null;
+        const canShowMod = Boolean(rawModId && (viewerIsSuperAdmin || !protectedIds.has(rawModId)));
+        return {
+          id: String(r["id"]),
+          name: String(r["name"]),
+          address: (r["address"] as string | null) ?? null,
+          latitude: Number(r["latitude"]),
+          longitude: Number(r["longitude"]),
+          radius_meters: Number(r["radius_meters"]),
+          is_active: Boolean(r["is_active"]),
+          effective_date: (r["effective_date"] as string | null) ?? null,
+          change_reason: (r["change_reason"] as string | null) ?? null,
+          updated_at: (r["updated_at"] as string | null) ?? null,
+          last_modified_by_name: canShowMod && rawModId ? (modifierNames.get(rawModId) ?? null) : null,
+        };
+      }),
     };
   });
 

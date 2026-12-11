@@ -600,7 +600,7 @@ export function CompanyCalendarWorkspace({
                   <span>
                     Last updated by{" "}
                     <strong className="font-medium text-foreground">
-                      {resolvedSelected.updatedByName ?? "HR Admin"}
+                      {resolvedSelected.updatedByName ?? "System"}
                     </strong>{" "}
                     on{" "}
                     {new Date(resolvedSelected.updatedAt).toLocaleString("en-IN", {

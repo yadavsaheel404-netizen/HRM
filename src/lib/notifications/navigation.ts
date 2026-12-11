@@ -5,6 +5,7 @@ import {
   resolvePrimaryRole,
   type Actor,
 } from "../permissions";
+import { SUBJECT_ORIGINATED_NOTIFICATION_TYPES } from "../privacy/super-admin-anonymity";
 
 export type NotificationIconKind =
   | "kyc"
@@ -288,7 +289,9 @@ export function resolveNotificationLink(
     meta["protectedSubject"] === true ||
     Boolean(
       options?.protectedIds &&
-        ((actorId && options.protectedIds.has(actorId)) ||
+        ((SUBJECT_ORIGINATED_NOTIFICATION_TYPES.has(t) &&
+          actorId &&
+          options.protectedIds.has(actorId)) ||
           (employeeFromMeta && options.protectedIds.has(employeeFromMeta)) ||
           (entityType === "profile" && entityId && options.protectedIds.has(entityId))),
     );

@@ -11,6 +11,8 @@ import {
 } from "./project-staffing.server";
 import { evalCanManageProjectSafe, selectProjectsSafe } from "./schema-compat.server";
 import { isProjectStaffable, isProjectWorkable } from "./projects/project-lifecycle";
+import { redactActorColumns } from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 import { todayIso } from "./timezone";
 import {
   evaluateAnnotationContributor,
@@ -130,7 +132,7 @@ export const createAllocation = createServerFn({ method: "POST" })
     // Protected system-owner accounts are never allocatable.
     const { map: targetMap, protectedIds } = await lookupTargetProfiles([data.userId]);
     if (protectedIds.has(data.userId)) {
-      throw new Error("That person cannot be allocated to projects.");
+      throw new Error("Only active employees can be allocated to projects.");
     }
 
     // Target employee must be an active account.
@@ -180,6 +182,8 @@ export const createAllocation = createServerFn({ method: "POST" })
       },
     });
 
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const callerIsProtected = snapshot.ids.has(context.userId);
     if (data.userId !== context.userId) {
       try {
         const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
@@ -192,7 +196,7 @@ export const createAllocation = createServerFn({ method: "POST" })
         const projLabel = projRow ? `${projRow.code} · ${projRow.name}` : "a project";
         await notify(supabaseAdmin, {
           userId: data.userId,
-          actorId: context.userId,
+          actorId: callerIsProtected ? null : context.userId,
           type: "allocation.assigned",
           title: `Assigned to ${projLabel}`,
           body: "Open My Assignments to review and acknowledge this assignment.",
@@ -207,7 +211,14 @@ export const createAllocation = createServerFn({ method: "POST" })
       }
     }
 
-    return { allocation: created };
+    return {
+      allocation: redactActorColumns(
+        created as unknown as Record<string, unknown>,
+        ["allocated_by", "reporting_lead_id", "acknowledged_by"],
+        snapshot.ids,
+        callerIsProtected,
+      ) as typeof created,
+    };
   });
 
 export const updateAllocation = createServerFn({ method: "POST" })
@@ -478,19 +489,32 @@ export const endAllocation = createServerFn({ method: "POST" })
 export const listMyAllocations = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await context.supabase
-      .from("project_allocations")
-      .select(
-        `${ALLOCATION_SELECT}, projects(id, code, name, client_name, task_unit, work_mode, shift, hourly_task_target, daily_task_target, quality_target_pct, max_rejection_rate_pct, status)`,
-      )
-      .eq("user_id", context.userId)
-      .neq("status", "ended")
-      .order("created_at", { ascending: false });
+    const [snapshot, { data, error }] = await Promise.all([
+      loadProtectedIdentitySnapshot(),
+      context.supabase
+        .from("project_allocations")
+        .select(
+          `${ALLOCATION_SELECT}, projects(id, code, name, client_name, task_unit, work_mode, shift, hourly_task_target, daily_task_target, quality_target_pct, max_rejection_rate_pct, status)`,
+        )
+        .eq("user_id", context.userId)
+        .neq("status", "ended")
+        .order("created_at", { ascending: false }),
+    ]);
     if (error) throw error;
-    return (data ?? []).filter((a) => {
-      const p = a.projects as { status?: string | null; deleted_at?: string | null } | null;
-      return Boolean(p && p.status !== "completed" && p.status !== "archived" && !p.deleted_at);
-    });
+    const viewerIsSuperAdmin = snapshot.ids.has(context.userId);
+    return (data ?? [])
+      .filter((a) => {
+        const p = a.projects as { status?: string | null; deleted_at?: string | null } | null;
+        return Boolean(p && p.status !== "completed" && p.status !== "archived" && !p.deleted_at);
+      })
+      .map((a) =>
+        redactActorColumns(
+          a as unknown as Record<string, unknown>,
+          ["allocated_by", "reporting_lead_id", "acknowledged_by"],
+          snapshot.ids,
+          viewerIsSuperAdmin,
+        ) as typeof a,
+      );
   });
 
 /**
@@ -515,7 +539,15 @@ export const acknowledgeAllocation = createServerFn({ method: "POST" })
     if (existing.user_id !== context.userId) {
       throw new Error("Only the assigned person can acknowledge this allocation.");
     }
-    if (existing.acknowledged_at) return { alreadyAcknowledged: true, allocation: existing };
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const viewerIsSuperAdmin = snapshot.ids.has(context.userId);
+    const safeExisting = redactActorColumns(
+      existing as unknown as Record<string, unknown>,
+      ["allocated_by"],
+      snapshot.ids,
+      viewerIsSuperAdmin,
+    ) as typeof existing;
+    if (existing.acknowledged_at) return { alreadyAcknowledged: true, allocation: safeExisting };
 
     const projRes = await selectProjectsSafe(context.supabase, existing.project_id);
     const parentProject = projRes.rows[0];
@@ -544,7 +576,11 @@ export const acknowledgeAllocation = createServerFn({ method: "POST" })
       detail: { project_id: updated.project_id, acknowledged_at: updated.acknowledged_at },
     });
 
-    if (existing.allocated_by && existing.allocated_by !== context.userId) {
+    if (
+      existing.allocated_by &&
+      existing.allocated_by !== context.userId &&
+      !snapshot.ids.has(context.userId)
+    ) {
       try {
         const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
         const { notify } = await import("./daily-queries.server");
@@ -571,7 +607,15 @@ export const acknowledgeAllocation = createServerFn({ method: "POST" })
       }
     }
 
-    return { alreadyAcknowledged: false, allocation: updated };
+    return {
+      alreadyAcknowledged: false,
+      allocation: redactActorColumns(
+        updated as unknown as Record<string, unknown>,
+        ["allocated_by", "reporting_lead_id", "acknowledged_by"],
+        snapshot.ids,
+        viewerIsSuperAdmin,
+      ) as typeof updated,
+    };
   });
 
 /** Phase 3 will call this before accepting any work log. */

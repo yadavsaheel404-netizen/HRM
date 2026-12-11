@@ -138,7 +138,7 @@ export function maskProtectedAuditActor<
   return {
     ...row,
     actor_id: null,
-    actor_email: "System Administrator",
+    actor_email: null,
   };
 }
 

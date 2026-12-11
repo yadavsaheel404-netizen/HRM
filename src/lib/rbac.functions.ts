@@ -13,13 +13,16 @@ export const getPermissionMatrix = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
-    const [{ data: canManage }, { data: canAudit }] = await Promise.all([
+    const { loadActor } = await import("./actor.server");
+    const [actor, { data: canManage }, { data: canAudit }] = await Promise.all([
+      loadActor(supabase, userId),
       supabase.rpc("has_permission", { _user_id: userId, _permission: "rbac:manage:all" }),
       supabase.rpc("has_permission", { _user_id: userId, _permission: "audit:read:all" }),
     ]);
     if (canManage !== true && canAudit !== true) {
       await requirePermission(supabase, userId, "rbac:manage:all");
     }
+    const isSuperAdmin = actor.roles.includes("super_admin");
 
     const [{ data: roles }, { data: permissions, error }, { data: rolePermissions }] =
       await Promise.all([
@@ -33,9 +36,11 @@ export const getPermissionMatrix = createServerFn({ method: "GET" })
       ]);
     if (error) throw error;
     return {
-      roles: roles ?? [],
+      roles: isSuperAdmin ? (roles ?? []) : (roles ?? []).filter((r) => r.role !== "super_admin"),
       permissions: permissions ?? [],
-      rolePermissions: rolePermissions ?? [],
+      rolePermissions: isSuperAdmin
+        ? (rolePermissions ?? [])
+        : (rolePermissions ?? []).filter((rp) => rp.role !== "super_admin"),
       canEdit: canManage === true,
     };
   });
@@ -127,8 +132,16 @@ export const setUserRoles = createServerFn({ method: "POST" })
     const actorRoles = (actorRoleRows ?? []).map((r) => r.role as AppRole);
     const currentRoles = (targetRoleRows ?? []).map((r) => r.role as AppRole);
 
-    if (data.roles.includes("super_admin") || currentRoles.includes("super_admin")) {
-      throw new Error("Forbidden: The Super Admin role is protected and cannot be assigned or modified.");
+    if (data.roles.includes("super_admin")) {
+      throw new Error(
+        "Forbidden: You cannot modify roles for a user who holds higher or protected authority.",
+      );
+    }
+
+    if (!actorRoles.includes("super_admin") && currentRoles.includes("super_admin")) {
+      throw new Error(
+        "Forbidden: You cannot modify roles for a user who holds higher or protected authority.",
+      );
     }
 
     if (!canModifyUserRoles(actorRoles, currentRoles)) {
@@ -212,10 +225,16 @@ export const listAuditLogs = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await requirePermission(context.supabase, context.userId, "audit:read:all");
     const { loadActor } = await import("./actor.server");
-    const { loadProtectedAccountIds, maskProtectedAuditActor } = await import("./work-type.server");
-    const [actor, protectedIds, { data, error }] = await Promise.all([
+    const { maskProtectedAuditActor } = await import("./work-type.server");
+    const { isProtectedAuditRow, sanitizeAuditDetailForViewer } = await import(
+      "./privacy/super-admin-anonymity"
+    );
+    const { loadProtectedIdentitySnapshot } = await import(
+      "./privacy/super-admin-anonymity.server"
+    );
+    const [actor, snapshot, { data, error }] = await Promise.all([
       loadActor(context.supabase, context.userId),
-      loadProtectedAccountIds(context.supabase),
+      loadProtectedIdentitySnapshot(),
       context.supabase
         .from("audit_logs")
         .select("id, actor_id, actor_email, action, entity_type, entity_id, detail, created_at")
@@ -224,5 +243,14 @@ export const listAuditLogs = createServerFn({ method: "GET" })
     ]);
     if (error) throw error;
     const isSuperAdmin = actor.roles.includes("super_admin");
-    return (data ?? []).map((row) => maskProtectedAuditActor(row, protectedIds, isSuperAdmin));
+    return (data ?? [])
+      .filter((row) => isSuperAdmin || !isProtectedAuditRow(row, snapshot.ids))
+      .map((row) => ({
+        ...maskProtectedAuditActor(row, snapshot.ids, isSuperAdmin),
+        detail: sanitizeAuditDetailForViewer(
+          (row.detail ?? null) as Record<string, unknown> | null,
+          snapshot,
+          isSuperAdmin,
+        ),
+      }));
   });

@@ -50,6 +50,8 @@ import {
   validateUploadedTemplateFile,
 } from "./email-center/custom-templates";
 import { DEFAULT_EMAIL_TEMPLATES, renderEmailTemplate } from "./recruitment/email-templates";
+import { redactActorIdForViewer } from "./privacy/super-admin-anonymity";
+import { loadProtectedIdentitySnapshot } from "./privacy/super-admin-anonymity.server";
 import {
   containsHeaderInjection,
   createHostingerSmtpTransport,
@@ -198,7 +200,10 @@ async function loadRecipientPoolForActor(
 function mapCustomTemplateRow(
   row: any,
   canViewAttachmentPath: boolean,
+  privacy?: { protectedIds?: ReadonlySet<string>; viewerIsSuperAdmin?: boolean },
 ): CustomEmailTemplateRecord {
+  const protectedIds = privacy?.protectedIds ?? new Set<string>();
+  const viewerIsSuperAdmin = Boolean(privacy?.viewerIsSuperAdmin);
   const isRelieving = isRelievingStyleCustomTemplate({
     templateName: row.name,
     attachmentFilename: row.attachment_filename,
@@ -255,16 +260,21 @@ function mapCustomTemplateRow(
     status: row.status ?? "draft",
     requiresElevatedApproval: Boolean(row.requires_elevated_approval),
     version: Number(row.version ?? 1),
-    createdBy: row.created_by ?? null,
-    updatedBy: row.updated_by ?? null,
-    approvedBy: row.approved_by ?? null,
+    createdBy: redactActorIdForViewer(row.created_by ?? null, protectedIds, viewerIsSuperAdmin),
+    updatedBy: redactActorIdForViewer(row.updated_by ?? null, protectedIds, viewerIsSuperAdmin),
+    approvedBy: redactActorIdForViewer(row.approved_by ?? null, protectedIds, viewerIsSuperAdmin),
     approvedAt: row.approved_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-function mapBatchRow(row: any): EmailDispatchBatchRecord {
+function mapBatchRow(
+  row: any,
+  privacy?: { protectedIds?: ReadonlySet<string>; viewerIsSuperAdmin?: boolean },
+): EmailDispatchBatchRecord {
+  const protectedIds = privacy?.protectedIds ?? new Set<string>();
+  const viewerIsSuperAdmin = Boolean(privacy?.viewerIsSuperAdmin);
   return {
     id: row.id,
     idempotencyKey: row.idempotency_key,
@@ -286,7 +296,7 @@ function mapBatchRow(row: any): EmailDispatchBatchRecord {
     skippedCount: Number(row.skipped_count ?? 0),
     personalEmailCount: Number(row.personal_email_count ?? 0),
     workEmailCount: Number(row.work_email_count ?? 0),
-    createdBy: row.created_by ?? null,
+    createdBy: redactActorIdForViewer(row.created_by ?? null, protectedIds, viewerIsSuperAdmin),
     startedAt: row.started_at ?? null,
     completedAt: row.completed_at ?? null,
     createdAt: row.created_at,
@@ -323,7 +333,11 @@ function mapBatchItemRow(row: any, canViewPersonalEmails: boolean): EmailDispatc
   };
 }
 
-async function recalculateBatchCounts(db: SupabaseClient<any>, batchId: string) {
+async function recalculateBatchCounts(
+  db: SupabaseClient<any>,
+  batchId: string,
+  privacy?: { protectedIds?: ReadonlySet<string>; viewerIsSuperAdmin?: boolean },
+) {
   const { data: rows, error } = await db
     .from("email_dispatch_items")
     .select("status")
@@ -381,7 +395,7 @@ async function recalculateBatchCounts(db: SupabaseClient<any>, batchId: string) 
     .single();
 
   if (upErr) rethrowDbError("Updating batch status failed", upErr);
-  return mapBatchRow(updated);
+  return mapBatchRow(updated, privacy);
 }
 
 /**
@@ -721,7 +735,8 @@ export const listCustomEmailTemplates = createServerFn({ method: "POST" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const db = looseDb(supabaseAdmin);
 
-    const [tplRes, verRes] = await Promise.all([
+    const [snapshot, tplRes, verRes] = await Promise.all([
+      loadProtectedIdentitySnapshot(),
       db.from("custom_email_templates").select("*").order("updated_at", { ascending: false }),
       db
         .from("custom_email_template_versions")
@@ -729,6 +744,10 @@ export const listCustomEmailTemplates = createServerFn({ method: "POST" })
         .order("version", { ascending: false })
         .limit(300),
     ]);
+    const privacy = {
+      protectedIds: snapshot.ids,
+      viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+    };
 
     if (tplRes.error && isMissingSchemaResourceError(tplRes.error)) {
       return {
@@ -741,7 +760,7 @@ export const listCustomEmailTemplates = createServerFn({ method: "POST" })
     if (tplRes.error) rethrowDbError("Loading custom email templates failed", tplRes.error);
 
     const templates = (tplRes.data ?? []).map((row: any) =>
-      mapCustomTemplateRow(row, access.canAccessPrivateTemplateFiles),
+      mapCustomTemplateRow(row, access.canAccessPrivateTemplateFiles, privacy),
     );
 
     const versionsByTemplateId: Record<string, CustomEmailTemplateVersionRecord[]> = {};
@@ -766,7 +785,11 @@ export const listCustomEmailTemplates = createServerFn({ method: "POST" })
             ? v.forbidden_source_literals
             : [],
           status: v.status,
-          changedBy: v.changed_by ?? null,
+          changedBy: redactActorIdForViewer(
+            v.changed_by ?? null,
+            privacy.protectedIds,
+            privacy.viewerIsSuperAdmin,
+          ),
           createdAt: v.created_at,
         });
         versionsByTemplateId[v.template_id] = arr;
@@ -1157,9 +1180,14 @@ export const uploadAndSaveCustomTemplate = createServerFn({ method: "POST" })
       },
     });
 
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const privacy = {
+      protectedIds: snapshot.ids,
+      viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+    };
     return {
       template: {
-        ...mapCustomTemplateRow(saved, true),
+        ...mapCustomTemplateRow(saved, true, privacy),
         documentMode: resolvedDocumentMode,
         fieldMappings,
         documentPlaceholders,
@@ -1211,7 +1239,13 @@ export const archiveCustomEmailTemplate = createServerFn({ method: "POST" })
       },
     });
 
-    return { template: mapCustomTemplateRow(updated, true) };
+    const snapshot = await loadProtectedIdentitySnapshot();
+    return {
+      template: mapCustomTemplateRow(updated, true, {
+        protectedIds: snapshot.ids,
+        viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+      }),
+    };
   });
 
 /**
@@ -1492,9 +1526,13 @@ export const convertStoredCustomDocxTemplate = createServerFn({ method: "POST" }
       },
     });
 
+    const snapshot = await loadProtectedIdentitySnapshot();
     return {
       template: {
-        ...mapCustomTemplateRow(saved, true),
+        ...mapCustomTemplateRow(saved, true, {
+          protectedIds: snapshot.ids,
+          viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+        }),
         documentPlaceholders,
         forbiddenSourceLiterals: mergedForbidden,
       },
@@ -1541,7 +1579,12 @@ export const previewCustomEmailTemplate = createServerFn({ method: "POST" })
     if (tplErr) rethrowDbError("Loading custom template failed", tplErr);
     if (!tplRow) throw new Error("Custom email template not found.");
 
-    const template = mapCustomTemplateRow(tplRow, access.canAccessPrivateTemplateFiles);
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const privacy = {
+      protectedIds: snapshot.ids,
+      viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+    };
+    const template = mapCustomTemplateRow(tplRow, access.canAccessPrivateTemplateFiles, privacy);
     if (data.overrideDocumentMode) {
       template.documentMode = data.overrideDocumentMode;
     }
@@ -1829,10 +1872,15 @@ export const createBulkDispatchBatch = createServerFn({ method: "POST" })
       .eq("idempotency_key", data.idempotencyKey.trim())
       .maybeSingle();
 
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const privacy = {
+      protectedIds: snapshot.ids,
+      viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+    };
     if (existingBatch) {
       return {
         deduplicated: true,
-        batch: mapBatchRow(existingBatch),
+        batch: mapBatchRow(existingBatch, privacy),
         skipped: [] as { recordId: string; fullName: string; reason: string }[],
       };
     }
@@ -2142,7 +2190,7 @@ export const createBulkDispatchBatch = createServerFn({ method: "POST" })
 
     return {
       deduplicated: false,
-      batch: mapBatchRow(createdBatch),
+      batch: mapBatchRow(createdBatch, privacy),
       skipped,
     };
   });
@@ -2182,9 +2230,14 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
 
     if (bErr) rethrowDbError("Loading dispatch batch failed", bErr);
     if (!batchRow) throw new Error("Dispatch batch not found.");
+    const snapshot = await loadProtectedIdentitySnapshot();
+    const privacy = {
+      protectedIds: snapshot.ids,
+      viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+    };
     if (batchRow.status === "canceled") {
       return {
-        batch: mapBatchRow(batchRow),
+        batch: mapBatchRow(batchRow, privacy),
         processedInChunk: 0,
         remainingQueued: 0,
       };
@@ -2209,7 +2262,7 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
 
     const items = (queuedItems ?? []) as any[];
     if (items.length === 0) {
-      const updatedBatch = await recalculateBatchCounts(db, batchRow.id);
+      const updatedBatch = await recalculateBatchCounts(db, batchRow.id, privacy);
       return {
         batch: updatedBatch,
         processedInChunk: 0,
@@ -2228,7 +2281,7 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
     if (claimErr) rethrowDbError("Locking dispatch chunk items failed", claimErr);
     const activeItems = (claimedRows ?? []) as any[];
     if (activeItems.length === 0) {
-      const updatedBatch = await recalculateBatchCounts(db, batchRow.id);
+      const updatedBatch = await recalculateBatchCounts(db, batchRow.id, privacy);
       return {
         batch: updatedBatch,
         processedInChunk: 0,
@@ -2741,7 +2794,7 @@ export const processBulkDispatchChunk = createServerFn({ method: "POST" })
       }
     }
 
-    const updatedBatch = await recalculateBatchCounts(db, batchRow.id);
+    const updatedBatch = await recalculateBatchCounts(db, batchRow.id, privacy);
     return {
       batch: updatedBatch,
       processedInChunk: processedCount,
@@ -2764,20 +2817,27 @@ export const listDispatchBatches = createServerFn({ method: "POST" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const db = looseDb(supabaseAdmin);
 
-    const { data: rows, error } = await db
-      .from("email_dispatch_batches")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(50);
+    const [snapshot, { data: rows, error }] = await Promise.all([
+      loadProtectedIdentitySnapshot(),
+      db
+        .from("email_dispatch_batches")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(50),
+    ]);
 
     if (error && isMissingSchemaResourceError(error)) {
       return { schemaReady: false, batches: [] as EmailDispatchBatchRecord[] };
     }
     if (error) rethrowDbError("Listing dispatch batches failed", error);
 
+    const privacy = {
+      protectedIds: snapshot.ids,
+      viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+    };
     return {
       schemaReady: true,
-      batches: (rows ?? []).map(mapBatchRow),
+      batches: (rows ?? []).map((row: any) => mapBatchRow(row, privacy)),
     };
   });
 
@@ -2800,7 +2860,8 @@ export const getDispatchBatchDetail = createServerFn({ method: "POST" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const db = looseDb(supabaseAdmin);
 
-    const [batchRes, itemsRes] = await Promise.all([
+    const [snapshot, batchRes, itemsRes] = await Promise.all([
+      loadProtectedIdentitySnapshot(),
       db.from("email_dispatch_batches").select("*").eq("id", data.batchId).maybeSingle(),
       db
         .from("email_dispatch_items")
@@ -2813,8 +2874,12 @@ export const getDispatchBatchDetail = createServerFn({ method: "POST" })
     if (!batchRes.data) throw new Error("Dispatch batch not found.");
     if (itemsRes.error) rethrowDbError("Loading batch items failed", itemsRes.error);
 
+    const privacy = {
+      protectedIds: snapshot.ids,
+      viewerIsSuperAdmin: actor.roles.includes("super_admin"),
+    };
     return {
-      batch: mapBatchRow(batchRes.data),
+      batch: mapBatchRow(batchRes.data, privacy),
       items: (itemsRes.data ?? []).map((row: any) =>
         mapBatchItemRow(row, access.canViewPersonalEmails),
       ),

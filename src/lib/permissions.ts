@@ -235,6 +235,34 @@ export function canManageCompanyCalendar(
 }
 
 /**
+ * Employee-specific shift schedule mutations (creating, updating, restoring, or
+ * revoking individual shift overrides) are restricted strictly to Super Admin.
+ * HR and Admin can view employee shift schedules and manage organization-wide shifts,
+ * but cannot create, update, or delete individual employee shift schedules.
+ */
+export function canManageEmployeeShiftPolicies(
+  actorRoles: readonly string[],
+): boolean {
+  return actorRoles.includes("super_admin");
+}
+
+/**
+ * Authorizes shift-policy mutations by target scope:
+ * - `"organization"`: HR, Admin, or Super Admin via `canManageCompanyCalendar`
+ * - `"employee"`: Super Admin only via `canManageEmployeeShiftPolicies`
+ */
+export function canManageShiftPolicyScope(
+  scope: "organization" | "employee",
+  actorRoles: readonly string[],
+  actorPermissions: readonly string[],
+): boolean {
+  if (scope === "employee") {
+    return canManageEmployeeShiftPolicies(actorRoles);
+  }
+  return canManageCompanyCalendar(actorRoles, actorPermissions);
+}
+
+/**
  * Attendance Cycle summaries (27th–26th) are visible org-wide to Super Admin, Founder,
  * HR, and Admin, and team-scoped read-only to Managers. Leads and Employees are denied.
  */

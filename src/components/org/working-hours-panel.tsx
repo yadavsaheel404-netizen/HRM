@@ -66,8 +66,13 @@ export function WorkingHoursPanel() {
   const [busy, setBusy] = useState<"preview" | "save" | null>(null);
 
   const canManage = data?.canManage === true;
+  const canManageEmployeeShifts = data?.canManageEmployeeShifts === true;
 
   function openEdit(source?: ShiftPolicy) {
+    if (source?.scope === "employee" && !canManageEmployeeShifts) {
+      toast.error("Only Super Admin may modify employee-specific shift schedules.");
+      return;
+    }
     setRestoreFrom(source ?? null);
     setStart(source?.shiftStart ?? data?.current.shiftStart ?? "09:30");
     setEnd(source?.shiftEnd ?? data?.current.shiftEnd ?? "18:00");
@@ -80,13 +85,15 @@ export function WorkingHoursPanel() {
     setEditOpen(true);
   }
 
+  const targetScope = restoreFrom?.scope === "employee" ? ("employee" as const) : ("organization" as const);
   const input = {
     shiftStart: start,
     shiftEnd: end,
     effectiveFrom: from,
     effectiveUntil: until || null,
     reason,
-    scope: "organization" as const,
+    scope: targetScope,
+    userId: targetScope === "employee" ? (restoreFrom?.userId ?? null) : null,
     confirmRetroactive: confirm,
   };
   const touch = <T,>(setter: (v: T) => void) => (v: T) => {
@@ -241,7 +248,9 @@ export function WorkingHoursPanel() {
               </div>
               <div className="space-y-1.5">
                 <Label>Applies to</Label>
-                <p className="flex h-9 items-center rounded-md border bg-muted/40 px-3 text-xs">Entire Organization</p>
+                <p className="flex h-9 items-center rounded-md border bg-muted/40 px-3 text-xs">
+                  {targetScope === "employee" ? "Employee-specific override" : "Entire Organization"}
+                </p>
               </div>
               <div className="space-y-1.5">
                 <Label>Policy status</Label>
@@ -355,6 +364,7 @@ export function WorkingHoursPanel() {
               <thead className="bg-muted/50 text-left text-muted-foreground">
                 <tr>
                   <th className="px-2 py-2">Ver.</th>
+                  <th className="px-2 py-2">Scope</th>
                   <th className="px-2 py-2">Timing</th>
                   <th className="px-2 py-2">Effective</th>
                   <th className="px-2 py-2">Previous</th>
@@ -364,38 +374,55 @@ export function WorkingHoursPanel() {
                 </tr>
               </thead>
               <tbody>
-                {(data?.history ?? []).map((p) => (
-                  <tr key={p.id} className="border-t align-top">
-                    <td className="px-2 py-2 tabular-nums">v{p.version}</td>
-                    <td className="px-2 py-2 whitespace-nowrap">
-                      {formatTimeHm12(p.shiftStart)} – {formatTimeHm12(p.shiftEnd)}
-                    </td>
-                    <td className="px-2 py-2 whitespace-nowrap">
-                      {fmtDate(p.effectiveFrom)} → {fmtDate(p.effectiveUntil)}
-                    </td>
-                    <td className="px-2 py-2 whitespace-nowrap">
-                      {p.previousShiftStart && p.previousShiftEnd
-                        ? `${formatTimeHm12(p.previousShiftStart)} – ${formatTimeHm12(p.previousShiftEnd)}`
-                        : "—"}
-                    </td>
-                    <td className="px-2 py-2">
-                      <p>{p.reason ?? "—"}</p>
-                      <p className="text-muted-foreground">
-                        {p.createdByName ?? "System"} · {p.createdAt ? new Date(p.createdAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "baseline"}
-                      </p>
-                    </td>
-                    <td className="px-2 py-2">
-                      <Badge variant={p.status === "active" ? "outline" : "neutral"}>{p.status}</Badge>
-                    </td>
-                    <td className="px-2 py-2">
-                      {p.scope === "organization" ? (
-                        <Button size="sm" variant="ghost" onClick={() => openEdit(p)}>
-                          <RotateCcw className="mr-1 size-3" /> Restore
-                        </Button>
-                      ) : null}
-                    </td>
-                  </tr>
-                ))}
+                {(data?.history ?? []).map((p) => {
+                  const canRestoreRow =
+                    (p.scope === "organization" && canManage) ||
+                    (p.scope === "employee" && canManageEmployeeShifts);
+                  return (
+                    <tr key={p.id} className="border-t align-top">
+                      <td className="px-2 py-2 tabular-nums">v{p.version}</td>
+                      <td className="px-2 py-2 whitespace-nowrap">
+                        {p.scope === "employee" ? (
+                          <div className="space-y-0.5">
+                            <Badge variant="outline">Employee override</Badge>
+                            {p.employeeName ? (
+                              <p className="text-[11px] text-muted-foreground">{p.employeeName}</p>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span>Organization</span>
+                        )}
+                      </td>
+                      <td className="px-2 py-2 whitespace-nowrap">
+                        {formatTimeHm12(p.shiftStart)} – {formatTimeHm12(p.shiftEnd)}
+                      </td>
+                      <td className="px-2 py-2 whitespace-nowrap">
+                        {fmtDate(p.effectiveFrom)} → {fmtDate(p.effectiveUntil)}
+                      </td>
+                      <td className="px-2 py-2 whitespace-nowrap">
+                        {p.previousShiftStart && p.previousShiftEnd
+                          ? `${formatTimeHm12(p.previousShiftStart)} – ${formatTimeHm12(p.previousShiftEnd)}`
+                          : "—"}
+                      </td>
+                      <td className="px-2 py-2">
+                        <p>{p.reason ?? "—"}</p>
+                        <p className="text-muted-foreground">
+                          {p.createdByName ?? "System"} · {p.createdAt ? new Date(p.createdAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "baseline"}
+                        </p>
+                      </td>
+                      <td className="px-2 py-2">
+                        <Badge variant={p.status === "active" ? "outline" : "neutral"}>{p.status}</Badge>
+                      </td>
+                      <td className="px-2 py-2">
+                        {canRestoreRow ? (
+                          <Button size="sm" variant="ghost" onClick={() => openEdit(p)}>
+                            <RotateCcw className="mr-1 size-3" /> Restore
+                          </Button>
+                        ) : null}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

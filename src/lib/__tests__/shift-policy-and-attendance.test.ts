@@ -15,7 +15,11 @@ import {
 } from "../shift/shift-policy";
 import { evaluateMorningPunctuality, buildAttendanceTimeline } from "../attendance/attendance-monitoring";
 import { buildDaySlotsForShift, DAY_SLOTS, slotKeyOf, slotRange } from "../slots";
-import { canManageCompanyCalendar } from "../permissions";
+import {
+  canManageCompanyCalendar,
+  canManageEmployeeShiftPolicies,
+  canManageShiftPolicyScope,
+} from "../permissions";
 import { ATTENDANCE_MONITORING_COLUMNS } from "../attendance/attendance-export";
 import { buildEmployeeCycleReport, getAttendanceCycleForDate } from "../calendar/company-calendar";
 import fs from "node:fs";
@@ -334,6 +338,30 @@ describe("authorization and export reconciliation", () => {
       expect(canManageCompanyCalendar([role], ["attendance:read:all"])).toBe(false);
     }
   });
+  it("restricts employee-specific shift creation/editing/deletion to Super Admin only while preserving org-wide shift permissions for HR & Admin", () => {
+    expect(canManageEmployeeShiftPolicies(["super_admin"])).toBe(true);
+    for (const role of ["hr", "admin", "founder", "manager", "lead", "employee"]) {
+      expect(canManageEmployeeShiftPolicies([role])).toBe(false);
+    }
+
+    // Organization-wide shift schedules remain editable by HR, Admin, and Super Admin
+    expect(canManageShiftPolicyScope("organization", ["super_admin"], [])).toBe(true);
+    expect(canManageShiftPolicyScope("organization", ["hr"], ["org:manage:all"])).toBe(true);
+    expect(canManageShiftPolicyScope("organization", ["hr"], ["attendance:update:all"])).toBe(true);
+    expect(canManageShiftPolicyScope("organization", ["admin"], ["org:manage:all"])).toBe(true);
+    expect(canManageShiftPolicyScope("organization", ["admin"], ["import:manage:all"])).toBe(true);
+    for (const role of ["founder", "manager", "lead", "employee"]) {
+      expect(canManageShiftPolicyScope("organization", [role], ["org:manage:all", "attendance:read:all"])).toBe(false);
+    }
+
+    // Employee-specific shift overrides are blocked for HR and Admin even when holding org/attendance permissions
+    expect(canManageShiftPolicyScope("employee", ["super_admin"], [])).toBe(true);
+    expect(canManageShiftPolicyScope("employee", ["hr"], ["org:manage:all", "attendance:update:all"])).toBe(false);
+    expect(canManageShiftPolicyScope("employee", ["admin"], ["org:manage:all", "import:manage:all", "attendance:update:all"])).toBe(false);
+    for (const role of ["founder", "manager", "lead", "employee"]) {
+      expect(canManageShiftPolicyScope("employee", [role], ["org:manage:all"])).toBe(false);
+    }
+  });
   it("CSV columns come from the same derived row fields as the table", () => {
     const row = {
       workDate: D, checkInAt: at("09:43"), checkOutAt: null, arrivalStatus: "late", minutesLate: 13,
@@ -367,5 +395,27 @@ describe("no hardcoded reporting time remains in derivation code", () => {
     expect(sql).not.toMatch(/UPDATE public\.(attendance_days|task_entries|break_logs)/i);
     expect(sql).not.toMatch(/DELETE FROM public\.(attendance_days|task_entries|break_logs)/i);
     expect(sql).not.toMatch(/DROP TABLE|DISABLE ROW LEVEL SECURITY/i);
+  });
+  it("server functions, UI, and SQL migration enforce Super Admin-only employee shift mutations without breaking org shift management", () => {
+    const serverSrc = read("lib/shift-policy.functions.ts");
+    expect(serverSrc).toMatch(/canManageShiftPolicyScope/);
+    expect(serverSrc).toMatch(/canManageEmployeeShiftPolicies/);
+    expect(serverSrc).toMatch(/requireShiftPolicyManager\(\s*[\s\S]*data\.scope \?\? "organization"/);
+    expect(serverSrc).toMatch(/source\.scope === "employee"[\s\S]*requireShiftPolicyManager\(supabase,\s*context\.userId,\s*"employee"\)/);
+
+    const uiSrc = read("components/org/working-hours-panel.tsx");
+    expect(uiSrc).toMatch(/canManageEmployeeShifts/);
+    expect(uiSrc).toMatch(/p\.scope === "employee" && canManageEmployeeShifts/);
+    expect(uiSrc).toMatch(/source\?\.scope === "employee" && !canManageEmployeeShifts/);
+
+    const restrictSql = read("../supabase/migrations/20261211100000_restrict_employee_shift_policies_to_super_admin.sql");
+    expect(restrictSql).toMatch(/IF p_scope = 'employee' OR p_user_id IS NOT NULL THEN[\s\S]*IF NOT v_is_super_admin THEN/);
+    expect(restrictSql).toMatch(/public\.has_role\(v_actor, 'hr'\)/);
+    expect(restrictSql).toMatch(/public\.has_role\(v_actor, 'admin'\)/);
+    expect(restrictSql).toMatch(/v_row_scope = 'employee' AND NOT v_is_super_admin/);
+    expect(restrictSql).toMatch(/scope = p_scope[\s\S]*user_id IS NOT DISTINCT FROM p_user_id/);
+    expect(restrictSql).toMatch(/REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public\.shift_policies FROM authenticated/);
+    expect(restrictSql).not.toMatch(/DELETE FROM public\.(shift_policies|attendance_days|task_entries|break_logs)/i);
+    expect(restrictSql).not.toMatch(/DROP TABLE|DISABLE ROW LEVEL SECURITY/i);
   });
 });

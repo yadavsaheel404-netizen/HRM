@@ -1,6 +1,10 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { canManageCompanyCalendar } from "./permissions";
+import {
+  canManageCompanyCalendar,
+  canManageEmployeeShiftPolicies,
+  canManageShiftPolicyScope,
+} from "./permissions";
 import { todayIso } from "./timezone";
 import {
   applyPlanInMemory,
@@ -58,10 +62,19 @@ function toProposal(i: ShiftPolicyChangeInput): ShiftPolicyProposal {
   };
 }
 
-async function requireManager(supabase: LooseSupabase, userId: string) {
+async function requireShiftPolicyManager(
+  supabase: LooseSupabase,
+  userId: string,
+  scope: "organization" | "employee" = "organization",
+) {
   const { loadActor } = await import("./actor.server");
   const actor = await loadActor(supabase as never, userId);
-  if (!canManageCompanyCalendar(actor.roles, actor.permissions)) {
+  if (!canManageShiftPolicyScope(scope, actor.roles, actor.permissions)) {
+    if (scope === "employee") {
+      throw new Error(
+        "Forbidden: only Super Admin may create, update, or delete employee-specific shift schedules.",
+      );
+    }
     throw new Error(
       "Forbidden: only authorized HR, Admin, or Super Admin users may change organization working hours.",
     );
@@ -105,6 +118,10 @@ async function buildPreview(supabase: LooseSupabase, input: ShiftPolicyChangeInp
   const { loadShiftPolicies } = await import("./shift/shift-policy.server");
   const { loadProfileNames, nameOf } = await import("./profile-names.server");
   const { loadProtectedAccountIds } = await import("./work-type.server");
+
+  if ((input.scope ?? "organization") === "organization" && input.userId) {
+    throw new Error("Organization policies cannot name an employee.");
+  }
 
   const today = todayIso();
   const { policies, schemaReady } = await loadShiftPolicies(supabase);
@@ -227,9 +244,12 @@ export const getShiftPolicyWorkspace = createServerFn({ method: "POST" })
     const { loadActor } = await import("./actor.server");
     const { loadShiftPolicies } = await import("./shift/shift-policy.server");
     const { loadProfileNames, nameOf } = await import("./profile-names.server");
+    const { loadProtectedAccountIds } = await import("./work-type.server");
 
     const actor = await loadActor(supabase, userId);
     const canManage = canManageCompanyCalendar(actor.roles, actor.permissions);
+    const canManageEmployeeShifts = canManageEmployeeShiftPolicies(actor.roles);
+    const isSuperAdmin = actor.roles.includes("super_admin");
     const today = todayIso();
     const { policies, schemaReady } = await loadShiftPolicies(supabase as unknown as LooseSupabase);
 
@@ -240,21 +260,38 @@ export const getShiftPolicyWorkspace = createServerFn({ method: "POST" })
       (p) => p.scope === "organization" && p.status === "active" && (p.effectiveUntil == null || p.effectiveUntil >= today),
     );
 
-    let history: Array<ShiftPolicy & { createdByName: string | null }> = [];
+    let history: Array<ShiftPolicy & { createdByName: string | null; employeeName: string | null }> = [];
     if (canManage) {
-      const names = await loadProfileNames(
-        supabase,
-        policies.map((p) => p.createdBy).filter((id): id is string => Boolean(id)),
-      );
+      const protectedIds = await loadProtectedAccountIds(supabase as never);
+      const profileIds = new Set<string>();
+      for (const p of policies) {
+        if (p.createdBy) profileIds.add(p.createdBy);
+        if (p.scope === "employee" && p.userId) profileIds.add(p.userId);
+      }
+      const names = await loadProfileNames(supabase, [...profileIds]);
       history = [...policies]
         .sort((a, b) => b.effectiveFrom.localeCompare(a.effectiveFrom) || b.version - a.version)
-        .map((p) => ({ ...p, createdByName: p.createdBy ? nameOf(names, p.createdBy) : null }));
+        .map((p) => ({
+          ...p,
+          createdByName: p.createdBy
+            ? !isSuperAdmin && protectedIds.has(p.createdBy)
+              ? "Protected Account"
+              : nameOf(names, p.createdBy)
+            : null,
+          employeeName:
+            p.scope === "employee" && p.userId
+              ? !isSuperAdmin && protectedIds.has(p.userId)
+                ? "Protected Account"
+                : nameOf(names, p.userId)
+              : null,
+        }));
     }
 
     return {
       today,
       schemaReady,
       canManage,
+      canManageEmployeeShifts,
       isFounderReadOnly: actor.roles.includes("founder") && !canManage,
       current: toShiftSummary(orgResolved),
       mine: toShiftSummary(resolved),
@@ -270,7 +307,11 @@ export const previewShiftPolicyChange = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: ShiftPolicyChangeInput) => normalizeInput(input))
   .handler(async ({ data, context }) => {
-    await requireManager(context.supabase as unknown as LooseSupabase, context.userId);
+    await requireShiftPolicyManager(
+      context.supabase as unknown as LooseSupabase,
+      context.userId,
+      data.scope ?? "organization",
+    );
     return buildPreview(context.supabase as unknown as LooseSupabase, data);
   });
 
@@ -282,6 +323,9 @@ async function applyChange(
   extraDetail: Record<string, unknown> = {},
 ) {
   const { writeAudit } = await import("./audit.server");
+  if ((data.scope ?? "organization") === "organization" && data.userId) {
+    throw new Error("Organization policies cannot name an employee.");
+  }
   const preview = await buildPreview(supabase, data);
   if (!preview.ok) throw new Error(preview.errors.join(" "));
   if (!preview.schemaReady) {
@@ -314,6 +358,9 @@ async function applyChange(
     }
     if (msg.includes("shift_policy_overlap")) {
       throw new Error("The new timing overlaps an existing policy. Reload and try again.");
+    }
+    if (msg.includes("employee-specific") || msg.includes("only Super Admin")) {
+      throw new Error("Forbidden: only Super Admin may create, update, or delete employee-specific shift schedules.");
     }
     if (msg.includes("forbidden")) {
       throw new Error("Forbidden: only HR, Admin, or Super Admin may change working hours.");
@@ -359,7 +406,7 @@ export const saveShiftPolicy = createServerFn({ method: "POST" })
   .validator((input: ShiftPolicyChangeInput) => normalizeInput(input))
   .handler(async ({ data, context }) => {
     const supabase = context.supabase as unknown as LooseSupabase;
-    await requireManager(supabase, context.userId);
+    await requireShiftPolicyManager(supabase, context.userId, data.scope ?? "organization");
     return applyChange(supabase, context.userId, data, "shift_policy.changed");
   });
 
@@ -380,11 +427,14 @@ export const restorePreviousShiftPolicy = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }) => {
     const supabase = context.supabase as unknown as LooseSupabase;
-    await requireManager(supabase, context.userId);
+    await requireShiftPolicyManager(supabase, context.userId, "organization");
     const { loadShiftPolicies } = await import("./shift/shift-policy.server");
     const { policies } = await loadShiftPolicies(supabase);
     const source = policies.find((p) => p.id === data.policyId);
     if (!source) throw new Error("That policy version no longer exists.");
+    if (source.scope === "employee") {
+      await requireShiftPolicyManager(supabase, context.userId, "employee");
+    }
     return applyChange(
       supabase,
       context.userId,
